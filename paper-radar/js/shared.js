@@ -4,9 +4,326 @@ import { renderInlineRichText } from "./renderers.js";
 
 export const HIGH_DELTA_VERDICTS = ["mechanism-first", "cross-domain-transfer"];
 
+export const VERDICT_PRIORITY = [
+  "mechanism-first",
+  "cross-domain-transfer",
+  "engineering-synthesis",
+  "rebranded-variant",
+];
+
+export function normalizeStars(rawStars) {
+  return Math.max(1, Math.min(5, Number(rawStars) || 3));
+}
+
 export function formatStars(count) {
-  const stars = Math.max(1, Math.min(5, Number(count) || 3));
+  const stars = normalizeStars(count);
   return "★".repeat(stars) + "☆".repeat(5 - stars);
+}
+
+export function getPaperVerdictRank(verdictId) {
+  const clean = String(verdictId || "").trim();
+  if (!clean) return VERDICT_PRIORITY.length;
+  const idx = VERDICT_PRIORITY.indexOf(clean);
+  return idx === -1 ? VERDICT_PRIORITY.length : idx;
+}
+
+export function getHighestPaperVerdict(paper) {
+  const innovations = Array.isArray(paper?.atomic_innovations) ? paper.atomic_innovations : [];
+  let bestId = "";
+  let bestRank = Number.POSITIVE_INFINITY;
+  for (const inn of innovations) {
+    const verdictId = String(inn?.substantive_delta_verdict || "").trim();
+    if (!verdictId) continue;
+    const effectiveRank = getPaperVerdictRank(verdictId);
+    if (effectiveRank < bestRank) {
+      bestRank = effectiveRank;
+      bestId = verdictId;
+    }
+  }
+  return bestId;
+}
+
+export function getPaperAggregatedAxisTags(paper) {
+  const innovations = Array.isArray(paper?.atomic_innovations) ? [...paper.atomic_innovations] : [];
+  innovations.sort(
+    (a, b) =>
+      getPaperVerdictRank(a?.substantive_delta_verdict) -
+      getPaperVerdictRank(b?.substantive_delta_verdict)
+  );
+  const bottleneckIds = [];
+  const mechanismIds = [];
+  const seenBottlenecks = new Set();
+  const seenMechanisms = new Set();
+  for (const inn of innovations) {
+    for (const rawId of inn?.bottleneck_tags || []) {
+      const id = String(rawId || "").trim();
+      if (id && !seenBottlenecks.has(id)) {
+        seenBottlenecks.add(id);
+        bottleneckIds.push(id);
+      }
+    }
+    for (const rawId of inn?.mechanism_tags || []) {
+      const id = String(rawId || "").trim();
+      if (id && !seenMechanisms.has(id)) {
+        seenMechanisms.add(id);
+        mechanismIds.push(id);
+      }
+    }
+  }
+  return { bottleneckIds, mechanismIds };
+}
+
+export function aggregateLibraryAxisOptions(papers, payload) {
+  const bottleneckById = new Map((payload?.bottlenecks || []).map((b) => [b.id, b]));
+  const mechanismById = new Map((payload?.mechanisms || []).map((m) => [m.id, m]));
+  const bottleneckPaperCounts = new Map();
+  const mechanismPaperCounts = new Map();
+
+  for (const paper of papers || []) {
+    const { bottleneckIds, mechanismIds } = getPaperAggregatedAxisTags(paper);
+    for (const id of bottleneckIds) {
+      bottleneckPaperCounts.set(id, (bottleneckPaperCounts.get(id) || 0) + 1);
+    }
+    for (const id of mechanismIds) {
+      mechanismPaperCounts.set(id, (mechanismPaperCounts.get(id) || 0) + 1);
+    }
+  }
+
+  const buildOrdered = (registryList, lookupMap, countsMap) => {
+    const ordered = [];
+    const seen = new Set();
+    for (const entry of registryList || []) {
+      if (countsMap.has(entry.id)) {
+        seen.add(entry.id);
+        ordered.push({ id: entry.id, name: entry.name || entry.id, name_en: entry.name_en || "" });
+      }
+    }
+    for (const id of countsMap.keys()) {
+      if (!seen.has(id)) {
+        const entry = lookupMap.get(id);
+        ordered.push({ id, name: entry?.name || id, name_en: entry?.name_en || "" });
+      }
+    }
+    return ordered;
+  };
+
+  return {
+    bottlenecks: buildOrdered(payload?.bottlenecks, bottleneckById, bottleneckPaperCounts),
+    mechanisms: buildOrdered(payload?.mechanisms, mechanismById, mechanismPaperCounts),
+  };
+}
+
+export function matchesAxisSelection(itemValues, selectedSet) {
+  if (!selectedSet || selectedSet.size === 0) return true;
+  if (!Array.isArray(itemValues)) {
+    return selectedSet.has(String(itemValues || ""));
+  }
+  return itemValues.some((val) => selectedSet.has(val));
+}
+
+export function compactSearchText(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[\s\-_.:/()[\]'"]+/g, "");
+}
+
+export function matchesSearchTokens(corpus, queryTokens) {
+  if (!queryTokens || queryTokens.length === 0) return true;
+  if (!corpus) return false;
+  return queryTokens.every((token) => {
+    if (corpus.raw.includes(token)) return true;
+    const compactToken = compactSearchText(token);
+    return compactToken.length >= 2 && corpus.compact.includes(compactToken);
+  });
+}
+
+export function hasOpenSourceCode(paper) {
+  return Boolean(String(paper?.code_url || "").trim());
+}
+
+export function formatConciseAffiliation(affiliation, year) {
+  const raw = String(affiliation || "")
+    .replace(/\u00b7/g, " / ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const cleanYear = year ? String(year).trim() : "";
+
+  if (!raw) {
+    return cleanYear;
+  }
+
+  const segments = raw
+    .split(/\s*(?:[,;、/]|\band\b)\s*/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  let concise = segments.slice(0, 2).join(" / ");
+  if (segments.length > 2) {
+    concise = `${concise} 等`;
+  }
+  if (concise.length > 30) {
+    concise = `${concise.slice(0, 29).trimEnd()}…`;
+  }
+  return cleanYear ? `${concise} / ${cleanYear}` : concise;
+}
+
+export function resolveGlanceBrief(paper, { maxFallbackChars = 72 } = {}) {
+  const brief = paper?.glance_brief && typeof paper.glance_brief === "object" ? paper.glance_brief : {};
+  const oneLiner = String(brief.one_liner || "").replace(/\u00b7/g, " / ").trim();
+  const keySignal = String(brief.key_signal || "").replace(/\u00b7/g, " / ").trim();
+  if (oneLiner) {
+    return {
+      oneLiner,
+      keySignal,
+      isFallback: false,
+    };
+  }
+
+  const rawFallback = String(paper?.breakthrough_point || paper?.true_bottleneck || "")
+    .replace(/\u00b7/g, " / ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const truncated =
+    rawFallback.length > maxFallbackChars
+      ? `${rawFallback.slice(0, maxFallbackChars).trimEnd()}…`
+      : rawFallback;
+
+  return {
+    oneLiner: truncated,
+    keySignal,
+    isFallback: true,
+  };
+}
+
+export function buildArchetypeNameMap(payload) {
+  const list = Array.isArray(payload?.paper_archetypes) ? payload.paper_archetypes : [];
+  return new Map(list.map((entry) => [entry.id, entry.name]));
+}
+
+export function getPaperArchetypeIds(paper) {
+  if (!Array.isArray(paper?.paper_archetypes)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of paper.paper_archetypes) {
+    const id = String(raw || "").trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export const DEFAULT_PUBLICATION_TIERS = Object.freeze([
+  Object.freeze({ id: "ccf-a", name: "CCF A", name_en: "CCF Class A" }),
+  Object.freeze({ id: "ccf-b", name: "CCF B", name_en: "CCF Class B" }),
+  Object.freeze({ id: "ccf-c", name: "CCF C", name_en: "CCF Class C" }),
+  Object.freeze({ id: "sci-q1", name: "SCI 1区", name_en: "CAS SCI Q1" }),
+  Object.freeze({ id: "sci-q2", name: "SCI 2区", name_en: "CAS SCI Q2" }),
+  Object.freeze({ id: "sci-q3", name: "SCI 3区", name_en: "CAS SCI Q3" }),
+  Object.freeze({ id: "sci-q4", name: "SCI 4区", name_en: "CAS SCI Q4" }),
+  Object.freeze({ id: "arxiv", name: "arXiv", name_en: "arXiv Preprint" }),
+]);
+
+const DEFAULT_PUBLICATION_TIER_NAME_BY_ID = new Map(
+  DEFAULT_PUBLICATION_TIERS.map((entry) => [entry.id, entry.name])
+);
+
+const TOP_PUBLICATION_TIERS = new Set(["ccf-a", "sci-q1"]);
+const FORMAL_PUBLICATION_TIERS = new Set(["ccf-b", "ccf-c", "sci-q2", "sci-q3", "sci-q4"]);
+
+export function buildPublicationTierNameMap(payload) {
+  const map = new Map(DEFAULT_PUBLICATION_TIER_NAME_BY_ID);
+  const list = Array.isArray(payload?.publication_tiers) ? payload.publication_tiers : [];
+  for (const entry of list) {
+    if (entry?.id && entry?.name) {
+      map.set(entry.id, entry.name);
+    }
+  }
+  return map;
+}
+
+export function resolvePublicationTierName(tierId, tierNameById = null) {
+  const clean = String(tierId || "").trim();
+  if (!clean) return "";
+  if (tierNameById instanceof Map && tierNameById.has(clean)) {
+    return tierNameById.get(clean);
+  }
+  return DEFAULT_PUBLICATION_TIER_NAME_BY_ID.get(clean) || clean;
+}
+
+export function resolvePaperPublicationTiers(paper) {
+  const raw = Array.isArray(paper?.publication_tiers) ? paper.publication_tiers : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const id = String(item || "").trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  if (out.length > 0) return out;
+  if (/^\s*arxiv\b/i.test(String(paper?.publication_status || ""))) {
+    return ["arxiv"];
+  }
+  return [];
+}
+
+export function classifyPublicationTier(tierId) {
+  const clean = String(tierId || "").trim();
+  if (TOP_PUBLICATION_TIERS.has(clean)) return "top";
+  if (FORMAL_PUBLICATION_TIERS.has(clean)) return "formal";
+  if (clean === "arxiv") return "preprint";
+  return "unknown";
+}
+
+export function publicationTierRankClass(tierId) {
+  const rank = classifyPublicationTier(tierId);
+  if (rank === "top") return "pub-tier-top";
+  if (rank === "formal") return "pub-tier-formal";
+  if (rank === "preprint") return "pub-tier-preprint";
+  return "";
+}
+
+export function publicationTierBadgeClass(tierId) {
+  const rankClass = publicationTierRankClass(tierId);
+  return rankClass ? `pub-tier-badge ${rankClass}` : "pub-tier-badge";
+}
+
+export function renderPublicationTierBadges(doc, paper, tierNameById = null, options = {}) {
+  const role = options.role || "pub-tier-badge";
+  const tierIds = resolvePaperPublicationTiers(paper);
+  return tierIds.map((tierId) => {
+    const label = resolvePublicationTierName(tierId, tierNameById);
+    const rank = classifyPublicationTier(tierId);
+    return el(doc, "span", {
+      className: publicationTierBadgeClass(tierId),
+      dataset: {
+        role,
+        tierId,
+        tierRank: rank,
+      },
+      textContent: label,
+    });
+  });
+}
+
+export function renderPublicationTierGroup(doc, paper, tierNameById = null, options = {}) {
+  const badges = renderPublicationTierBadges(doc, paper, tierNameById, {
+    role: "pub-tier-badge",
+    ...options,
+  });
+  if (badges.length === 0) return null;
+  return el(
+    doc,
+    "span",
+    {
+      className: "paper-tier-group",
+      dataset: { role: "pub-tier-group" },
+    },
+    badges
+  );
 }
 
 export function verdictSealClass(verdictId) {
@@ -125,6 +442,45 @@ export function syncPaperTriageButtons(
       : compact
         ? "对比篮"
         : "加入对比篮";
+  }
+}
+
+export function syncCardTriageControls(
+  entry,
+  readerState,
+  { compact = false, markBasketClass = true } = {}
+) {
+  const triage = getPaperTriageState(readerState, entry.paper.paper_id);
+  const { isRead, isStarred, inBasket } = triage;
+
+  entry.cardEl.classList.toggle("is-read", isRead);
+  entry.cardEl.classList.toggle("is-starred", isStarred);
+  entry.cardEl.classList.toggle("is-in-basket", inBasket);
+  entry.cardEl.dataset.read = String(isRead);
+  entry.cardEl.dataset.starred = String(isStarred);
+  entry.cardEl.dataset.inBasket = String(inBasket);
+
+  syncPaperTriageButtons(entry, triage, { compact, markBasketClass });
+
+  if (entry.readBadgeEl) {
+    entry.readBadgeEl.classList.toggle("is-visible", isRead);
+    entry.readBadgeEl.dataset.visible = String(isRead);
+    entry.readBadgeEl.textContent = isRead ? "已读" : "";
+  }
+  return triage;
+}
+
+export function triggerCardTriagePop(entry, changeType, { motionScope = null, win } = {}) {
+  const popOptions = (scale) => (win !== undefined ? { scale, win } : { scale });
+  if (changeType === "read") {
+    motionScope?.track?.(animatePop(entry.readBtn, popOptions(1.09)));
+    if (entry.cardEl?.dataset?.read === "true" && entry.readBadgeEl) {
+      motionScope?.track?.(animatePop(entry.readBadgeEl, popOptions(1.1)));
+    }
+  } else if (changeType === "star") {
+    motionScope?.track?.(animatePop(entry.starBtn, popOptions(1.12)));
+  } else if (changeType === "basket") {
+    motionScope?.track?.(animatePop(entry.basketBtn, popOptions(1.08)));
   }
 }
 

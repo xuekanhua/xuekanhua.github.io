@@ -2,8 +2,11 @@ import { el } from "../dom.js";
 import { animateElement, animateStagger, createMotionScope } from "../motion.js";
 import { renderInlineRichText } from "../renderers.js";
 import {
+  compactSearchText,
   createNeighborsDrawerControl,
   HIGH_DELTA_VERDICTS,
+  matchesAxisSelection,
+  matchesSearchTokens,
   normalizeAllInnovations,
   splitCsvValues,
   toggleToken,
@@ -70,20 +73,6 @@ function isHighDeltaPresetActive(verdicts) {
   return HIGH_DELTA_VERDICTS.every((id) => verdicts.includes(id));
 }
 
-function matchesAxisSelection(itemValues, selectedSet) {
-  if (selectedSet.size === 0) return true;
-  if (!Array.isArray(itemValues)) {
-    return selectedSet.has(String(itemValues || ""));
-  }
-  return itemValues.some((val) => selectedSet.has(val));
-}
-
-function compactSearchText(text) {
-  return String(text || "")
-    .toLowerCase()
-    .replace(/[\s\-_.:/()[\]'"]+/g, "");
-}
-
 function buildSearchCorpus(inn, lookups) {
   const parts = [
     inn.title,
@@ -121,16 +110,6 @@ function buildSearchCorpus(inn, lookups) {
     .map((segment) => compactSearchText(segment))
     .join(" ");
   return { raw, compact };
-}
-
-function matchesSearchTokens(corpus, queryTokens) {
-  if (queryTokens.length === 0) return true;
-  if (!corpus) return false;
-  return queryTokens.every((token) => {
-    if (corpus.raw.includes(token)) return true;
-    const compactToken = compactSearchText(token);
-    return compactToken.length >= 2 && corpus.compact.includes(compactToken);
-  });
 }
 
 export function renderInnovationsView({

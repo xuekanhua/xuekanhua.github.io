@@ -22,19 +22,30 @@ const SHORTCUT_GROUPS = [
     ],
   },
   {
+    title: "文献速览墙",
+    items: [
+      { keys: ["J", "K"], description: "在当前可见小卡间移动焦点" },
+      { keys: ["Enter"], description: "打开当前聚焦小卡的构思脉络报告" },
+      { keys: ["R"], description: "原地切换当前小卡已读状态" },
+      { keys: ["S"], description: "原地切换当前小卡收藏状态" },
+      { keys: ["C"], description: "原地加入或移出对比篮" },
+      { keys: ["/"], description: "直接聚焦本页关键词搜索框" },
+    ],
+  },
+  {
     title: "构思脉络报告",
     items: [
       { keys: ["R"], description: "原地切换当前论文已读状态" },
       { keys: ["S"], description: "原地切换当前论文收藏状态" },
       { keys: ["C"], description: "原地加入或移出对比篮" },
-      { keys: ["Esc"], description: "返回晨读刊流" },
+      { keys: ["Esc"], description: "返回来源视图（晨读刊流或文献速览墙）" },
     ],
   },
   {
     title: "全局导航",
     items: [
       { keys: ["["], description: "折叠或展开左侧栏专注模式" },
-      { keys: ["/"], description: "跳转并聚焦原子创新点检索框" },
+      { keys: ["/"], description: "速览墙聚焦本页搜索，其余页面跳转创新点检索" },
       { keys: ["?"], description: "呼出或关闭快捷键参考浮层" },
       { keys: ["Esc"], description: "优先关闭当前浮层" },
     ],
@@ -172,10 +183,12 @@ export function createKeyboardShortcutController({
   isUnlocked,
   getRouteKind,
   getDailyCards,
+  getListCards,
   getCurrentPaperId,
   getOverlayHost,
   actions,
 }) {
+  const resolveCardList = () => Array.from((getListCards || getDailyCards)?.() || []);
   let attached = false;
   let focusedPaperId = null;
   let focusedCardEl = null;
@@ -183,11 +196,11 @@ export function createKeyboardShortcutController({
   let closingModalEl = null;
   const motionScope = createMotionScope();
 
-  function clearDailyFocus() {
+  function clearListFocus() {
     if (focusedCardEl) {
       stripCardFocus(focusedCardEl);
     }
-    const cards = Array.from(getDailyCards?.() || []);
+    const cards = resolveCardList();
     for (const card of cards) {
       if (card.classList?.contains?.("is-kbd-focused") || card.hasAttribute?.("data-kbd-focused")) {
         stripCardFocus(card);
@@ -197,14 +210,14 @@ export function createKeyboardShortcutController({
     focusedCardEl = null;
   }
 
-  function resolveActiveDailyCard() {
-    const cards = Array.from(getDailyCards?.() || []);
+  function resolveActiveListCard() {
+    const cards = resolveCardList();
     if (!focusedPaperId) {
       return { cards, activeCard: null, activeIndex: -1 };
     }
     const activeIndex = cards.findIndex((card) => card.dataset?.paperId === focusedPaperId);
     if (activeIndex < 0) {
-      clearDailyFocus();
+      clearListFocus();
       return { cards, activeCard: null, activeIndex: -1 };
     }
     const activeCard = cards[activeIndex];
@@ -225,10 +238,10 @@ export function createKeyboardShortcutController({
     }
   }
 
-  function moveDailyFocus(delta) {
-    const { cards, activeIndex } = resolveActiveDailyCard();
+  function moveListFocus(delta) {
+    const { cards, activeIndex } = resolveActiveListCard();
     if (cards.length === 0) {
-      clearDailyFocus();
+      clearListFocus();
       return;
     }
     const nextIndex =
@@ -413,26 +426,26 @@ export function createKeyboardShortcutController({
     if (rawKey === "/") {
       evt.preventDefault?.();
       evt.stopPropagation?.();
-      actions.onFocusInnovationSearch?.();
+      (actions.onFocusSearch || actions.onFocusInnovationSearch)?.();
       return;
     }
 
     const lowerKey = rawKey.toLowerCase();
     const kind = getRouteKind?.() || "daily";
 
-    if (kind === "daily") {
+    if (kind === "daily" || kind === "deck") {
       if (lowerKey === "j") {
         evt.preventDefault?.();
-        moveDailyFocus(1);
+        moveListFocus(1);
         return;
       }
       if (lowerKey === "k") {
         evt.preventDefault?.();
-        moveDailyFocus(-1);
+        moveListFocus(-1);
         return;
       }
       if (rawKey === "Enter") {
-        const { activeCard } = resolveActiveDailyCard();
+        const { activeCard } = resolveActiveListCard();
         if (!activeCard) return;
         if (
           isInteractiveEnterTarget(doc?.activeElement, activeCard) ||
@@ -448,9 +461,9 @@ export function createKeyboardShortcutController({
         return;
       }
       if (lowerKey === "r" || lowerKey === "s" || lowerKey === "c") {
-        const { activeCard } = resolveActiveDailyCard();
+        const { activeCard } = resolveActiveListCard();
         if (dispatchPaperTriageShortcut(lowerKey, activeCard?.dataset?.paperId, evt)) {
-          resolveActiveDailyCard();
+          resolveActiveListCard();
         }
       }
       return;
@@ -459,7 +472,7 @@ export function createKeyboardShortcutController({
     if (kind === "paper") {
       if (rawKey === "Escape") {
         evt.preventDefault?.();
-        actions.onBackToDaily?.();
+        (actions.onBackFromPaper || actions.onBackToDaily)?.();
         return;
       }
       if (lowerKey === "r" || lowerKey === "s" || lowerKey === "c") {
@@ -480,11 +493,11 @@ export function createKeyboardShortcutController({
     }
     attached = false;
     closeHelpModal({ immediate: true });
-    clearDailyFocus();
+    clearListFocus();
   }
 
   function onRouteChange() {
-    clearDailyFocus();
+    clearListFocus();
   }
 
   return {
@@ -495,7 +508,7 @@ export function createKeyboardShortcutController({
     toggleHelpModal,
     isHelpModalOpen,
     onRouteChange,
-    syncDailyFocus: resolveActiveDailyCard,
+    syncListFocus: resolveActiveListCard,
     destroy: detach,
   };
 }

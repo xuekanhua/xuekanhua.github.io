@@ -20,6 +20,7 @@ import { refreshMermaidDiagrams } from "./renderers.js";
 import { createReaderStateStore } from "./state.js";
 import { createKeyboardShortcutController } from "./shortcuts.js";
 import { renderDailyFeedView } from "./views/daily.js";
+import { createEmptyDeckState, renderPaperDeckView } from "./views/deck.js";
 import {
   createEmptyInnovationFilters,
   parseInnovationRouteQuery,
@@ -97,6 +98,8 @@ export async function mountWorkbench({
     ...(route.startsWith("#/insights") ? parseInsightsRouteQuery(route) || {} : {}),
   };
   let dailyStatusFilter = "all";
+  let deckState = createEmptyDeckState();
+  let paperReturnRoute = "#/daily";
   let pendingUnlockReveal = false;
   let pendingFocusInnovationSearch = false;
 
@@ -203,6 +206,7 @@ export async function mountWorkbench({
   }
 
   function routeKind() {
+    if (route.startsWith("#/deck")) return "deck";
     if (route.startsWith("#/insights")) return "insights";
     if (route.startsWith("#/innovations")) return "innovations";
     if (route.startsWith("#/paper/")) return "paper";
@@ -391,6 +395,8 @@ export async function mountWorkbench({
     rememberDevice = false;
     unlockError = "";
     dailyStatusFilter = "all";
+    deckState = createEmptyDeckState();
+    paperReturnRoute = "#/daily";
     pendingUnlockReveal = false;
     pendingFocusInnovationSearch = false;
     renderLockedScreen();
@@ -471,6 +477,9 @@ export async function mountWorkbench({
       onBackToDaily() {
         navigateTo("#/daily");
       },
+      onBackFromPaper() {
+        navigateTo(paperReturnRoute || "#/daily");
+      },
       onDrillInnovations(filters = {}) {
         innovationFilterState = {
           ...createEmptyInnovationFilters(),
@@ -486,6 +495,9 @@ export async function mountWorkbench({
       },
       onFocusInnovationSearch() {
         focusInnovationSearch();
+      },
+      onFocusSearch() {
+        focusContextualSearch();
       },
       onToggleSidebar() {
         handleToggleSidebar();
@@ -531,7 +543,19 @@ export async function mountWorkbench({
     let element;
     const kind = routeKind();
 
-    if (kind === "insights") {
+    if (kind === "deck") {
+      element = renderPaperDeckView({
+        doc,
+        payload: decryptedPayload,
+        deckState,
+        onUpdateDeckState(nextState) {
+          deckState = nextState;
+        },
+        readerState: stateStore.getState(),
+        actions: sharedActions,
+        ...shellHooks,
+      });
+    } else if (kind === "insights") {
       element = renderInsightsView({
         doc,
         payload: decryptedPayload,
@@ -562,6 +586,7 @@ export async function mountWorkbench({
         payload: decryptedPayload,
         paperId,
         readerState: stateStore.getState(),
+        returnOrigin: paperReturnRoute === "#/deck" ? "deck" : "daily",
         actions: sharedActions,
         ...shellHooks,
       });
@@ -637,11 +662,13 @@ export async function mountWorkbench({
       currentState.theme === "light" ? "切换深色" : "切换浅色";
 
     const isDaily = route === "" || route === "#" || route.startsWith("#/daily");
+    const isDeck = route.startsWith("#/deck");
     const isInnovations = route.startsWith("#/innovations");
     const isInsights = route.startsWith("#/insights");
 
     const tabEntries = [
       [unlockedShell.navTabs.daily, isDaily],
+      [unlockedShell.navTabs.deck, isDeck],
       [unlockedShell.navTabs.innovations, isInnovations],
       [unlockedShell.navTabs.insights, isInsights],
     ];
@@ -731,6 +758,18 @@ export async function mountWorkbench({
       },
     });
 
+    const deckTab = el(doc, "a", {
+      href: "#/deck",
+      className: "view-tab",
+      title: "文献速览墙",
+      dataset: { action: "nav-deck", shortLabel: "览" },
+      textContent: "文献速览墙",
+      onClick: (evt) => {
+        evt.preventDefault();
+        navigateTo("#/deck");
+      },
+    });
+
     const innovationsTab = el(doc, "a", {
       href: "#/innovations",
       className: "view-tab",
@@ -763,7 +802,7 @@ export async function mountWorkbench({
         "aria-label": "核心工作台视图切换",
         dataset: { role: "primary-nav" },
       },
-      [navIndicatorEl, dailyTab, innovationsTab, insightsTab]
+      [navIndicatorEl, dailyTab, deckTab, innovationsTab, insightsTab]
     );
 
     const fileInput = el(doc, "input", {
@@ -897,6 +936,7 @@ export async function mountWorkbench({
       navIndicatorEl,
       navTabs: {
         daily: dailyTab,
+        deck: deckTab,
         innovations: innovationsTab,
         insights: insightsTab,
       },
@@ -1097,15 +1137,15 @@ export async function mountWorkbench({
     }
   }
 
-  function scheduleInnovationSearchFocus() {
-    if (destroyed || activeViewKind !== "innovations" || !activeViewRoot) return false;
-    const targetInput = activeViewRoot.querySelector('[data-role="innovation-search-input"]');
+  function scheduleSearchInputFocus(viewKind, selector) {
+    if (destroyed || activeViewKind !== viewKind || !activeViewRoot) return false;
+    const targetInput = activeViewRoot.querySelector(selector);
     if (!targetInput) return false;
 
     const applyFocus = () => {
       pendingFocusRafId = null;
-      if (destroyed || activeViewKind !== "innovations" || !activeViewRoot) return;
-      const liveInput = activeViewRoot.querySelector('[data-role="innovation-search-input"]');
+      if (destroyed || activeViewKind !== viewKind || !activeViewRoot) return;
+      const liveInput = activeViewRoot.querySelector(selector);
       if (!liveInput) return;
       liveInput.focus?.();
     };
@@ -1120,9 +1160,21 @@ export async function mountWorkbench({
     return true;
   }
 
+  function focusContextualSearch() {
+    if (!decryptedPayload || destroyed) return;
+    if (routeKind() === "deck") {
+      scheduleSearchInputFocus("deck", '[data-role="deck-search-input"]');
+      return;
+    }
+    focusInnovationSearch();
+  }
+
   function focusInnovationSearch() {
     if (!decryptedPayload || destroyed) return;
-    if (routeKind() === "innovations" && scheduleInnovationSearchFocus()) {
+    if (
+      routeKind() === "innovations" &&
+      scheduleSearchInputFocus("innovations", '[data-role="innovation-search-input"]')
+    ) {
       return;
     }
     pendingFocusInnovationSearch = true;
@@ -1131,8 +1183,13 @@ export async function mountWorkbench({
 
   function navigateTo(nextHash, { useTransition = true } = {}) {
     const previousRoute = route;
+    const previousKind = routeKind();
     const previousPath = previousRoute.split("?")[0];
     route = nextHash || "#/daily";
+    const nextKind = routeKind();
+    if (nextKind === "paper" && previousKind !== "paper") {
+      paperReturnRoute = previousKind === "deck" ? "#/deck" : "#/daily";
+    }
     const pathChanged = route.split("?")[0] !== previousPath;
     hydrateInnovationFiltersFromRoute(route);
     hydrateInsightsStateFromRoute(route);
@@ -1157,7 +1214,7 @@ export async function mountWorkbench({
       }
       if (pendingFocusInnovationSearch && activeViewKind === "innovations") {
         pendingFocusInnovationSearch = false;
-        scheduleInnovationSearchFocus();
+        scheduleSearchInputFocus("innovations", '[data-role="innovation-search-input"]');
       }
       if (pathChanged && unlockedShell?.brandMarkEl) {
         motionScope.track(triggerBrandMorph(unlockedShell.brandMarkEl, { win: getHostWindow() }));
@@ -1181,10 +1238,16 @@ export async function mountWorkbench({
     doc,
     isUnlocked: () => Boolean(!destroyed && decryptedPayload && unlockedShell),
     getRouteKind: () => routeKind(),
-    getDailyCards: () =>
-      activeViewKind === "daily" && activeViewRoot
-        ? Array.from(activeViewRoot.querySelectorAll('[data-role="paper-card"]'))
-        : [],
+    getListCards: () => {
+      if (!activeViewRoot) return [];
+      if (activeViewKind === "daily") {
+        return Array.from(activeViewRoot.querySelectorAll('[data-role="paper-card"]'));
+      }
+      if (activeViewKind === "deck") {
+        return Array.from(activeViewRoot.querySelectorAll('[data-role="deck-card"]'));
+      }
+      return [];
+    },
     getCurrentPaperId: () =>
       activeViewKind === "paper" ? activeViewRoot?.dataset?.paperId || "" : "",
     getOverlayHost: () => unlockedShell?.overlayRegionEl || null,

@@ -1,8 +1,14 @@
 import { el } from "../dom.js";
 import { createBrandMarkSvg } from "../icons.js";
-import { animatePop, animateStagger, createMotionScope } from "../motion.js";
+import { animateStagger, createMotionScope } from "../motion.js";
 import { renderInlineRichText } from "../renderers.js";
-import { formatStars, syncPaperTriageButtons } from "../shared.js";
+import {
+  buildPublicationTierNameMap,
+  formatStars,
+  renderPublicationTierGroup,
+  syncCardTriageControls,
+  triggerCardTriagePop,
+} from "../shared.js";
 
 const VALID_STATUS_FILTERS = new Set(["all", "unread", "starred"]);
 
@@ -93,7 +99,7 @@ function collectHighlightPapers(papers, mechanismFirstSet, limit = 5) {
     .slice(0, limit);
 }
 
-function buildPaperCardEntry({ doc, paper, domainNameById, actions }) {
+function buildPaperCardEntry({ doc, paper, domainNameById, publicationTierNameById, actions }) {
   const domainBadges = (paper.domains || []).map((domainId) =>
     el(doc, "span", {
       className: "domain-badge",
@@ -109,6 +115,9 @@ function buildPaperCardEntry({ doc, paper, domainNameById, actions }) {
   ]
     .filter(Boolean)
     .map((text) => el(doc, "span", { className: "paper-meta-item", textContent: text }));
+
+  const tierGroup = renderPublicationTierGroup(doc, paper, publicationTierNameById);
+  const metaStripChildren = tierGroup ? [...metaItems, tierGroup] : metaItems;
 
   const links = [
     el(doc, "a", {
@@ -229,7 +238,7 @@ function buildPaperCardEntry({ doc, paper, domainNameById, actions }) {
       paper.title_en
         ? el(doc, "p", { className: "paper-title-en" }, renderInlineRichText(doc, paper.title_en))
         : null,
-      el(doc, "div", { className: "paper-meta-strip" }, metaItems),
+      el(doc, "div", { className: "paper-meta-strip" }, metaStripChildren),
       el(doc, "div", { className: "triad-ledger" }, [
         el(doc, "p", { className: "triad-row triad-bottleneck" }, [
           el(doc, "span", { className: "triad-tag", textContent: "【真痛点】" }),
@@ -268,6 +277,7 @@ export function renderDailyFeedView({
 }) {
   const domains = payload.domains || [];
   const domainNameById = new Map(domains.map((d) => [d.id, d.name]));
+  const publicationTierNameById = buildPublicationTierNameMap(payload);
 
   const allPapers = sortPapersCanonical(payload.papers || []);
   const knownPaperIdSet = new Set(allPapers.map((p) => p.paper_id));
@@ -296,7 +306,7 @@ export function renderDailyFeedView({
   for (const paper of allPapers) {
     cardEntryByPaperId.set(
       paper.paper_id,
-      buildPaperCardEntry({ doc, paper, domainNameById, actions })
+      buildPaperCardEntry({ doc, paper, domainNameById, publicationTierNameById, actions })
     );
   }
 
@@ -562,28 +572,7 @@ export function renderDailyFeedView({
   }
 
   function syncCardEntry(entry) {
-    const { readSet, starSet, basketSet } = getSets();
-    const pid = entry.paper.paper_id;
-    const isRead = readSet.has(pid);
-    const isStarred = starSet.has(pid);
-    const inBasket = basketSet.has(pid);
-
-    entry.cardEl.classList.toggle("is-read", isRead);
-    entry.cardEl.classList.toggle("is-starred", isStarred);
-    entry.cardEl.classList.toggle("is-in-basket", inBasket);
-    entry.cardEl.dataset.read = String(isRead);
-    entry.cardEl.dataset.starred = String(isStarred);
-    entry.cardEl.dataset.inBasket = String(inBasket);
-
-    syncPaperTriageButtons(
-      entry,
-      { isRead, isStarred, inBasket },
-      { markBasketClass: true }
-    );
-
-    entry.readBadgeEl.classList.toggle("is-visible", isRead);
-    entry.readBadgeEl.dataset.visible = String(isRead);
-    entry.readBadgeEl.textContent = isRead ? "已读" : "";
+    syncCardTriageControls(entry, currentReaderState, { markBasketClass: true });
   }
 
   function syncMorningBriefProgress() {
@@ -796,16 +785,7 @@ export function renderDailyFeedView({
     if (paperId && cardEntryByPaperId.has(paperId)) {
       const entry = cardEntryByPaperId.get(paperId);
       syncCardEntry(entry);
-      if (changeType === "read") {
-        motionScope.track(animatePop(entry.readBtn, { scale: 1.09 }));
-        if (entry.cardEl.dataset.read === "true") {
-          motionScope.track(animatePop(entry.readBadgeEl, { scale: 1.1 }));
-        }
-      } else if (changeType === "star") {
-        motionScope.track(animatePop(entry.starBtn, { scale: 1.12 }));
-      } else if (changeType === "basket") {
-        motionScope.track(animatePop(entry.basketBtn, { scale: 1.08 }));
-      }
+      triggerCardTriagePop(entry, changeType, { motionScope });
     } else {
       for (const entry of cardEntryByPaperId.values()) {
         syncCardEntry(entry);

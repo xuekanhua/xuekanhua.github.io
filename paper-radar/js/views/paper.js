@@ -7,11 +7,13 @@ import {
 } from "../motion.js";
 import { renderInlineRichText, renderMathElement, renderMermaidDiagram } from "../renderers.js";
 import {
+  buildPublicationTierNameMap,
   createNeighborsDrawerControl,
   formatStars,
   getPaperTriageState,
   normalizeAllInnovations,
   normalizeTargetKey,
+  renderPublicationTierGroup,
   syncPaperTriageButtons,
   verdictSealClass,
 } from "../shared.js";
@@ -25,10 +27,23 @@ export function renderPaperReportView({
   payload,
   paperId,
   readerState,
+  returnOrigin = "daily",
   actions,
   registerCleanup = null,
   registerStateSync = null,
 }) {
+  const isFromDeck = returnOrigin === "deck";
+  const normalizedReturnOrigin = isFromDeck ? "deck" : "daily";
+  const backFullLabel = isFromDeck ? "返回文献速览墙" : "返回晨读刊流";
+  const backCompactLabel = isFromDeck ? "返回速览墙" : "返回晨读";
+  const handleBack = () => {
+    if (typeof actions?.onBackFromPaper === "function") {
+      actions.onBackFromPaper();
+    } else {
+      actions?.onBackToDaily?.();
+    }
+  };
+
   const allPapers = payload.papers || [];
   const paper = allPapers.find((item) => item.paper_id === paperId);
 
@@ -41,20 +56,23 @@ export function renderPaperReportView({
         el(doc, "h2", { className: "missing-heading", textContent: "未找到该文献的构思脉络报告" }),
         el(doc, "p", {
           className: "missing-copy",
-          textContent: "该文献标识可能已被合并或尚未同步至当前密文包，请返回晨读刊流重新选择。",
+          textContent: isFromDeck
+            ? "该文献标识可能已被合并或尚未同步至当前密文包，请返回文献速览墙重新选择。"
+            : "该文献标识可能已被合并或尚未同步至当前密文包，请返回晨读刊流重新选择。",
         }),
         el(doc, "button", {
           type: "button",
           className: "btn btn-primary",
-          dataset: { action: "back-to-daily" },
-          textContent: "返回晨读刊流",
-          onClick: () => actions.onBackToDaily(),
+          dataset: { action: "back-to-daily", returnOrigin: normalizedReturnOrigin },
+          textContent: backFullLabel,
+          onClick: () => handleBack(),
         }),
       ]
     );
   }
 
   const domainNameById = new Map((payload.domains || []).map((d) => [d.id, d.name]));
+  const publicationTierNameById = buildPublicationTierNameMap(payload);
   const bottleneckNameById = new Map((payload.bottlenecks || []).map((b) => [b.id, b.name]));
   const mechanismNameById = new Map((payload.mechanisms || []).map((m) => [m.id, m.name]));
   const verdictNameById = new Map(
@@ -170,9 +188,9 @@ export function renderPaperReportView({
     el(doc, "button", {
       type: "button",
       className: "btn",
-      dataset: { action: "back-to-daily" },
-      textContent: "返回晨读刊流",
-      onClick: () => actions.onBackToDaily(),
+      dataset: { action: "back-to-daily", returnOrigin: normalizedReturnOrigin },
+      textContent: backFullLabel,
+      onClick: () => handleBack(),
     }),
     el(doc, "div", { className: "reader-utility-actions" }, topToolbarRight),
   ]);
@@ -192,9 +210,9 @@ export function renderPaperReportView({
         el(doc, "button", {
           type: "button",
           className: "btn sticky-back-btn",
-          dataset: { action: "back-to-daily" },
-          textContent: "返回晨读",
-          onClick: () => actions.onBackToDaily(),
+          dataset: { action: "back-to-daily", returnOrigin: normalizedReturnOrigin },
+          textContent: backCompactLabel,
+          onClick: () => handleBack(),
         }),
         el(
           doc,
@@ -316,6 +334,9 @@ export function renderPaperReportView({
     .filter(Boolean)
     .map((text) => el(doc, "span", { className: "paper-meta-item", textContent: text }));
 
+  const tierGroup = renderPublicationTierGroup(doc, paper, publicationTierNameById);
+  const metaStripChildren = tierGroup ? [...metaItems, tierGroup] : metaItems;
+
   const externalResourceLinks = [];
   if (paper.source_url) {
     externalResourceLinks.push(
@@ -411,7 +432,7 @@ export function renderPaperReportView({
     },
     [
       heroHeader,
-      el(doc, "div", { className: "paper-meta-strip" }, metaItems),
+      el(doc, "div", { className: "paper-meta-strip" }, metaStripChildren),
       externalResourceLinks.length > 0
         ? el(doc, "div", { className: "reader-resource-row" }, externalResourceLinks)
         : null,
