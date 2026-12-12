@@ -26,6 +26,7 @@ function toggleInList(list, id) {
 export function createReaderStateStore(storage) {
   let state = {
     theme: "light",
+    sidebarCollapsed: false,
     readPaperIds: [],
     starredPaperIds: [],
     contrastBasketIds: [],
@@ -39,6 +40,9 @@ export function createReaderStateStore(storage) {
       if (parsed && typeof parsed === "object") {
         if (parsed.theme === "light" || parsed.theme === "dark") {
           state.theme = parsed.theme;
+        }
+        if (typeof parsed.sidebarCollapsed === "boolean") {
+          state.sidebarCollapsed = parsed.sidebarCollapsed;
         }
         state.readPaperIds = uniqueStrings(parsed.readPaperIds);
         state.starredPaperIds = uniqueStrings(parsed.starredPaperIds);
@@ -57,6 +61,7 @@ export function createReaderStateStore(storage) {
     getState() {
       return {
         theme: state.theme,
+        sidebarCollapsed: state.sidebarCollapsed,
         readPaperIds: [...state.readPaperIds],
         starredPaperIds: [...state.starredPaperIds],
         contrastBasketIds: [...state.contrastBasketIds],
@@ -67,6 +72,16 @@ export function createReaderStateStore(storage) {
       state.theme = state.theme === "light" ? "dark" : "light";
       persist();
       return state.theme;
+    },
+    toggleSidebarCollapsed() {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      persist();
+      return state.sidebarCollapsed;
+    },
+    setSidebarCollapsed(nextCollapsed) {
+      state.sidebarCollapsed = Boolean(nextCollapsed);
+      persist();
+      return state.sidebarCollapsed;
     },
     toggleRead(paperId) {
       state.readPaperIds = toggleInList(state.readPaperIds, paperId);
@@ -91,6 +106,7 @@ export function createReaderStateStore(storage) {
         {
           schemaVersion: 1,
           theme: state.theme,
+          sidebarCollapsed: state.sidebarCollapsed,
           readPaperIds: [...state.readPaperIds],
           starredPaperIds: [...state.starredPaperIds],
           contrastBasketIds: [...state.contrastBasketIds],
@@ -106,6 +122,9 @@ export function createReaderStateStore(storage) {
       }
       if (parsed.theme === "light" || parsed.theme === "dark") {
         state.theme = parsed.theme;
+      }
+      if (typeof parsed.sidebarCollapsed === "boolean") {
+        state.sidebarCollapsed = parsed.sidebarCollapsed;
       }
       state.readPaperIds = uniqueStrings(parsed.readPaperIds);
       state.starredPaperIds = uniqueStrings(parsed.starredPaperIds);

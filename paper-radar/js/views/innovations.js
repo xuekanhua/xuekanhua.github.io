@@ -1,5 +1,8 @@
 import { el } from "../dom.js";
+import { animateElement, animateStagger, createMotionScope } from "../motion.js";
+import { renderInlineRichText } from "../renderers.js";
 import {
+  createNeighborsDrawerControl,
   HIGH_DELTA_VERDICTS,
   normalizeAllInnovations,
   splitCsvValues,
@@ -136,7 +139,23 @@ export function renderInnovationsView({
   filterState,
   onUpdateFilterState,
   actions,
+  registerCleanup = null,
 }) {
+  const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+  const motionScope = createMotionScope();
+  let activeResultsMotionHandle = null;
+
+  function cancelResultsMotion() {
+    if (activeResultsMotionHandle) {
+      motionScope.cancel(activeResultsMotionHandle);
+      activeResultsMotionHandle = null;
+    }
+  }
+
+  registerCleanup?.(() => {
+    cancelResultsMotion();
+    motionScope.cancelAll();
+  });
   const domains = payload.domains || [];
   const bottlenecks = payload.bottlenecks || [];
   const mechanisms = payload.mechanisms || [];
@@ -160,14 +179,17 @@ export function renderInnovationsView({
     ...filterState,
   };
 
-  function commitState(patch, { rerenderBody = true, syncSearchInput = false } = {}) {
+  function commitState(
+    patch,
+    { rerenderBody = true, syncSearchInput = false, animateResults = true } = {}
+  ) {
     state = { ...state, ...patch };
     onUpdateFilterState?.(state);
     if (syncSearchInput && searchInput.value !== state.query) {
       searchInput.value = state.query;
     }
     if (rerenderBody) {
-      renderDynamicSections();
+      renderDynamicSections({ animateResults });
     }
   }
 
@@ -401,12 +423,6 @@ export function renderInnovationsView({
     );
   }
 
-  function toggleExpandedCard(innovationId) {
-    commitState({
-      expandedIds: toggleToken(state.expandedIds || [], innovationId),
-    });
-  }
-
   function jumpToCompareNeighbor(sourceInn, neighbor) {
     const targetId = neighbor.innovation_id;
     const { matchedInnovations } = evaluateMatches(state);
@@ -463,121 +479,11 @@ export function renderInnovationsView({
     targetCardNode?.scrollIntoView?.({ behavior: "smooth", block: "center" });
   }
 
-  function renderSimilarNeighborsPanel(inn) {
-    const neighbors = inn.similar_innovations || [];
-    if (neighbors.length === 0) {
-      return el(
-        doc,
-        "section",
-        {
-          className: "similar-neighbors-drawer",
-          dataset: { role: "similar-innovations-panel" },
-        },
-        [
-          el(doc, "p", {
-            className: "similar-neighbors-empty",
-            textContent: "当前已读库内尚无其他文献的相近原子创新点。",
-          }),
-        ]
-      );
-    }
-
-    const items = neighbors.map((neighbor, idx) => {
-      const nVerdictId = neighbor.substantive_delta_verdict || "";
-      const nVerdictLabel =
-        lookups.verdictNameById.get(nVerdictId) || nVerdictId || "未标注判别";
-
-      return el(
-        doc,
-        "li",
-        {
-          className: "similar-neighbor-item",
-          dataset: {
-            role: "similar-neighbor-item",
-            neighborId: neighbor.innovation_id,
-            neighborPaperId: neighbor.paper_id,
-          },
-        },
-        [
-          el(doc, "div", { className: "similar-neighbor-top" }, [
-            el(doc, "div", { className: "similar-neighbor-heading-row" }, [
-              el(doc, "span", {
-                className: "similar-neighbor-rank",
-                textContent: `#${idx + 1}`,
-              }),
-              el(doc, "strong", {
-                className: "similar-neighbor-title",
-                textContent: neighbor.title || neighbor.innovation_id,
-              }),
-              el(doc, "span", {
-                className: verdictSealClass(nVerdictId),
-                textContent: nVerdictLabel,
-              }),
-            ]),
-            el(doc, "div", { className: "similar-neighbor-actions" }, [
-              el(doc, "button", {
-                type: "button",
-                className: "btn",
-                dataset: {
-                  action: "jump-to-neighbor",
-                  targetInnovationId: neighbor.innovation_id,
-                },
-                textContent: "跳转比对此招式",
-                onClick: () => jumpToCompareNeighbor(inn, neighbor),
-              }),
-              el(doc, "a", {
-                className: "ext-link",
-                href: `#/paper/${encodeURIComponent(neighbor.paper_id)}`,
-                dataset: {
-                  action: "open-neighbor-paper",
-                  paperId: neighbor.paper_id,
-                },
-                textContent: "阅读所属构思脉络报告",
-                onClick: (evt) => {
-                  evt.preventDefault();
-                  actions.onOpenPaper?.(neighbor.paper_id);
-                },
-              }),
-            ]),
-          ]),
-          neighbor.paper_title_zh
-            ? el(doc, "p", {
-                className: "similar-neighbor-paper",
-                textContent: `所属文献：${neighbor.paper_title_zh}`,
-              })
-            : null,
-          el(doc, "p", {
-            className: "similar-neighbor-rationale",
-            dataset: { role: "neighbor-rationale" },
-            textContent: `相似关联判据：${neighbor.similarity_rationale || ""}`,
-          }),
-        ]
-      );
-    });
-
-    return el(
-      doc,
-      "section",
-      {
-        className: "similar-neighbors-drawer",
-        dataset: { role: "similar-innovations-panel" },
-      },
-      [
-        el(doc, "h4", {
-          className: "similar-neighbors-heading",
-          textContent: `离线预计算 Top-${neighbors.length} 相近原子创新点`,
-        }),
-        el(doc, "ol", { className: "similar-neighbors-list" }, items),
-      ]
-    );
-  }
-
   function renderInnovationCard(inn) {
     const verdictId = inn.substantive_delta_verdict || "";
     const verdictLabel = lookups.verdictNameById.get(verdictId) || verdictId || "未标注判别";
     const isExpanded = (state.expandedIds || []).includes(inn.innovation_id);
     const isFocusedTarget = state.focusedComparison?.targetId === inn.innovation_id;
-    const neighborCount = (inn.similar_innovations || []).length;
 
     const domainBadges = (inn.domains || []).map((domainId) =>
       el(doc, "span", {
@@ -611,6 +517,40 @@ export function renderInnovationsView({
       })
     );
 
+    const {
+      toggleBtn: toggleNeighborsBtn,
+      drawerHost,
+      toggle: toggleCardNeighborsInPlace,
+    } = createNeighborsDrawerControl({
+      doc,
+      win,
+      motionScope,
+      innovationId: inn.innovation_id,
+      neighbors: inn.similar_innovations || [],
+      verdictNameById: lookups.verdictNameById,
+      actionName: "toggle-neighbors",
+      hostClassName: "workbench-neighbors-host",
+      initialOpen: isExpanded,
+      renderPrimaryAction: (neighbor) =>
+        el(doc, "button", {
+          type: "button",
+          className: "btn",
+          dataset: {
+            action: "jump-to-neighbor",
+            targetInnovationId: neighbor.innovation_id,
+          },
+          textContent: "跳转比对此招式",
+          onClick: () => jumpToCompareNeighbor(inn, neighbor),
+        }),
+      onOpenPaper: (pid) => actions.onOpenPaper?.(pid),
+      onToggle: () => {
+        const nextExpandedIds = toggleToken(state.expandedIds || [], inn.innovation_id);
+        state = { ...state, expandedIds: nextExpandedIds };
+        onUpdateFilterState?.(state);
+        return nextExpandedIds.includes(inn.innovation_id);
+      },
+    });
+
     return el(
       doc,
       "article",
@@ -630,25 +570,33 @@ export function renderInnovationsView({
         el(doc, "header", { className: "workbench-innovation-header" }, [
           el(doc, "div", { className: "workbench-innovation-title-group" }, [
             el(doc, "h3", { className: "workbench-innovation-title" }, [
-              el(doc, "button", {
-                type: "button",
-                className: "workbench-title-toggle",
-                textContent: inn.title,
-                onClick: () => toggleExpandedCard(inn.innovation_id),
-              }),
+              el(
+                doc,
+                "button",
+                {
+                  type: "button",
+                  className: "workbench-title-toggle",
+                  onClick: toggleCardNeighborsInPlace,
+                },
+                renderInlineRichText(doc, inn.title)
+              ),
             ]),
             el(doc, "p", { className: "workbench-parent-paper-row" }, [
               el(doc, "span", { className: "parent-paper-prefix", textContent: "出自文献：" }),
-              el(doc, "a", {
-                className: "parent-paper-link",
-                href: `#/paper/${encodeURIComponent(inn.paper_id)}`,
-                dataset: { action: "open-parent-paper", paperId: inn.paper_id },
-                textContent: inn.paper_title_zh || inn.paper_id,
-                onClick: (evt) => {
-                  evt.preventDefault();
-                  actions.onOpenPaper?.(inn.paper_id);
+              el(
+                doc,
+                "a",
+                {
+                  className: "parent-paper-link",
+                  href: `#/paper/${encodeURIComponent(inn.paper_id)}`,
+                  dataset: { action: "open-parent-paper", paperId: inn.paper_id },
+                  onClick: (evt) => {
+                    evt.preventDefault();
+                    actions.onOpenPaper?.(inn.paper_id);
+                  },
                 },
-              }),
+                renderInlineRichText(doc, inn.paper_title_zh || inn.paper_id)
+              ),
             ]),
           ]),
           el(doc, "span", {
@@ -666,20 +614,20 @@ export function renderInnovationsView({
         el(doc, "dl", { className: "innovation-triad-grid" }, [
           el(doc, "div", { className: "innovation-triad-step" }, [
             el(doc, "dt", { textContent: "目标子痛点" }),
-            el(doc, "dd", { textContent: inn.sub_bottleneck || "" }),
+            el(doc, "dd", {}, renderInlineRichText(doc, inn.sub_bottleneck || "")),
           ]),
           el(doc, "div", { className: "innovation-triad-step" }, [
             el(doc, "dt", { textContent: "核心机制改动" }),
-            el(doc, "dd", { textContent: inn.mechanism_change || "" }),
+            el(doc, "dd", {}, renderInlineRichText(doc, inn.mechanism_change || "")),
           ]),
           el(doc, "div", { className: "innovation-triad-step" }, [
             el(doc, "dt", { textContent: "生效前提与副作用" }),
-            el(doc, "dd", { textContent: inn.preconditions_and_side_effects || "" }),
+            el(doc, "dd", {}, renderInlineRichText(doc, inn.preconditions_and_side_effects || "")),
           ]),
         ]),
         el(doc, "p", { className: "innovation-rationale" }, [
           el(doc, "strong", { textContent: "实质增量判据：" }),
-          inn.verdict_rationale || "",
+          ...renderInlineRichText(doc, inn.verdict_rationale || ""),
         ]),
         inn.code_anchor
           ? el(doc, "p", { className: "innovation-code-anchor", dataset: { role: "code-anchor" } }, [
@@ -688,19 +636,7 @@ export function renderInnovationsView({
             ])
           : null,
         el(doc, "footer", { className: "workbench-innovation-footer" }, [
-          el(doc, "button", {
-            type: "button",
-            className: isExpanded ? "btn btn-active-basket" : "btn",
-            "aria-expanded": isExpanded ? "true" : "false",
-            dataset: {
-              action: "toggle-neighbors",
-              innovationId: inn.innovation_id,
-            },
-            textContent: isExpanded
-              ? `收起相近原子创新点（${neighborCount}）`
-              : `查看 Top-5 相近原子创新点（${neighborCount}）`,
-            onClick: () => toggleExpandedCard(inn.innovation_id),
-          }),
+          toggleNeighborsBtn,
           el(doc, "a", {
             className: "ext-link",
             href: `#/paper/${encodeURIComponent(inn.paper_id)}`,
@@ -711,12 +647,13 @@ export function renderInnovationsView({
             },
           }),
         ]),
-        isExpanded ? renderSimilarNeighborsPanel(inn) : null,
+        drawerHost,
       ]
     );
   }
 
-  function renderDynamicSections() {
+  function renderDynamicSections({ animateResults = false } = {}) {
+    cancelResultsMotion();
     const {
       matchedInnovations,
       domainCounts,
@@ -787,34 +724,45 @@ export function renderInnovationsView({
     );
 
     if (matchedInnovations.length === 0) {
-      streamHost.replaceChildren(
-        el(
-          doc,
-          "div",
-          {
-            className: "empty-feed-notice",
-            dataset: { role: "empty-innovations" },
-          },
-          [
-            el(doc, "p", {
-              className: "empty-innovations-copy",
-              textContent: "当前分面组合与搜索词下没有匹配的原子创新点。可放宽某一维标签或点击重置筛选。",
-            }),
-            el(doc, "button", {
-              type: "button",
-              className: "btn btn-primary",
-              dataset: { action: "empty-reset-filters" },
-              textContent: "清空全部筛选条件",
-              onClick: () => {
-                commitState(createEmptyInnovationFilters(), {
-                  rerenderBody: true,
-                  syncSearchInput: true,
-                });
-              },
-            }),
-          ]
-        )
+      const emptyNotice = el(
+        doc,
+        "div",
+        {
+          className: "empty-feed-notice",
+          dataset: { role: "empty-innovations" },
+        },
+        [
+          el(doc, "p", {
+            className: "empty-innovations-copy",
+            textContent: "当前分面组合与搜索词下没有匹配的原子创新点。可放宽某一维标签或点击重置筛选。",
+          }),
+          el(doc, "button", {
+            type: "button",
+            className: "btn btn-primary",
+            dataset: { action: "empty-reset-filters" },
+            textContent: "清空全部筛选条件",
+            onClick: () => {
+              commitState(createEmptyInnovationFilters(), {
+                rerenderBody: true,
+                syncSearchInput: true,
+              });
+            },
+          }),
+        ]
       );
+      streamHost.replaceChildren(emptyNotice);
+      if (animateResults) {
+        activeResultsMotionHandle = motionScope.track(
+          animateElement(
+            emptyNotice,
+            {
+              opacity: [0, 1],
+              transform: ["translateY(6px)", "translateY(0px)"],
+            },
+            { duration: 180, win }
+          )
+        );
+      }
       return;
     }
 
@@ -839,8 +787,6 @@ export function renderInnovationsView({
         );
         orderedForDisplay.splice(0, orderedForDisplay.length, ...pinnedItems, ...remainingItems);
 
-        const sourceLabel = sourceInn ? `「${sourceInn.title}」` : "当前关注招式";
-        const targetLabel = `「${targetInn.title}」`;
         comparisonChildren.push(
           el(
             doc,
@@ -851,17 +797,25 @@ export function renderInnovationsView({
             },
             [
               el(doc, "div", { className: "comparison-focus-copy" }, [
-                el(doc, "p", {
-                  className: "comparison-focus-headline",
-                  textContent: sourceInn
-                    ? `近邻招式比对：${sourceLabel} 对照 ${targetLabel}`
-                    : `已定位目标招式：${targetLabel}`,
-                }),
+                el(
+                  doc,
+                  "p",
+                  { className: "comparison-focus-headline" },
+                  sourceInn
+                    ? [
+                        "近邻招式比对：「",
+                        ...renderInlineRichText(doc, sourceInn.title),
+                        "」 对照 「",
+                        ...renderInlineRichText(doc, targetInn.title),
+                        "」",
+                      ]
+                    : ["已定位目标招式：「", ...renderInlineRichText(doc, targetInn.title), "」"]
+                ),
                 state.focusedComparison.rationale
-                  ? el(doc, "p", {
-                      className: "comparison-focus-rationale",
-                      textContent: `相似判据：${state.focusedComparison.rationale}`,
-                    })
+                  ? el(doc, "p", { className: "comparison-focus-rationale" }, [
+                      "相似判据：",
+                      ...renderInlineRichText(doc, state.focusedComparison.rationale),
+                    ])
                   : null,
                 state.filterRelaxedNotice
                   ? el(doc, "p", {
@@ -906,13 +860,24 @@ export function renderInnovationsView({
       }
     }
 
-    streamHost.replaceChildren(
-      ...comparisonChildren,
-      ...orderedForDisplay.map((inn) => renderInnovationCard(inn))
-    );
+    const renderedCards = orderedForDisplay.map((inn) => renderInnovationCard(inn));
+    streamHost.replaceChildren(...comparisonChildren, ...renderedCards);
+
+    if (animateResults && renderedCards.length > 0) {
+      activeResultsMotionHandle = motionScope.track(
+        animateStagger(
+          renderedCards,
+          {
+            opacity: [0, 1],
+            transform: ["translateY(6px)", "translateY(0px)"],
+          },
+          { stepMs: 26, maxStaggerItems: 8, duration: 200, win }
+        )
+      );
+    }
   }
 
-  renderDynamicSections();
+  renderDynamicSections({ animateResults: false });
 
   return el(
     doc,

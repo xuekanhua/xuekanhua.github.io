@@ -5,7 +5,20 @@ import {
   unlockVaultWithPassphrase,
 } from "./crypto.js";
 import { el } from "./dom.js";
+import { createBrandMark, createSidebarCollapseIcon } from "./icons.js";
+import {
+  animateElement,
+  animateExit,
+  animatePop,
+  createMotionScope,
+  moveSpringIndicator,
+  preloadMotionLibrary,
+  runViewTransition,
+  triggerBrandMorph,
+} from "./motion.js";
+import { refreshMermaidDiagrams } from "./renderers.js";
 import { createReaderStateStore } from "./state.js";
+import { createKeyboardShortcutController } from "./shortcuts.js";
 import { renderDailyFeedView } from "./views/daily.js";
 import {
   createEmptyInnovationFilters,
@@ -18,6 +31,8 @@ import {
   renderInsightsView,
 } from "./views/insights.js";
 import { renderPaperReportView } from "./views/paper.js";
+
+const DEFAULT_TOAST_DURATION_MS = 4200;
 
 async function defaultFetchVault() {
   const response = await fetch("./vault.enc", { cache: "no-store" });
@@ -43,7 +58,8 @@ function triggerBrowserJsonDownload(doc, jsonText) {
   link.href = objectUrl;
   link.setAttribute("download", `paperradar-state-${new Date().toISOString().slice(0, 10)}.json`);
   link.click?.();
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+  const timer = setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+  timer?.unref?.();
 }
 
 export async function mountWorkbench({
@@ -53,6 +69,7 @@ export async function mountWorkbench({
   storage = globalThis.localStorage,
   initialHash = "#/daily",
   onExportState = null,
+  toastDurationMs = DEFAULT_TOAST_DURATION_MS,
 } = {}) {
   if (!root) {
     throw new Error("mountWorkbench requires a target root element.");
@@ -60,6 +77,9 @@ export async function mountWorkbench({
 
   const doc = root.ownerDocument || globalThis.document;
   const stateStore = createReaderStateStore(storage);
+
+  // Lazy non-blocking motion CDN preload in real browsers; zero-op in Node/offline
+  preloadMotionLibrary();
 
   let route = initialHash || "#/daily";
   let destroyed = false;
@@ -76,6 +96,81 @@ export async function mountWorkbench({
     ...createEmptyInsightsState(),
     ...(route.startsWith("#/insights") ? parseInsightsRouteQuery(route) || {} : {}),
   };
+  let dailyStatusFilter = "all";
+  let pendingUnlockReveal = false;
+  let pendingFocusInnovationSearch = false;
+
+  let unlockedShell = null;
+  let lockedShell = null;
+  let activeViewRoot = null;
+  let activeViewKind = null;
+  let activeViewCleanups = [];
+  let activeViewSyncHooks = [];
+  let toastDismissTimer = null;
+  let activeToastExitHandle = null;
+  let pendingFocusRafId = null;
+  const activeTimers = new Set();
+  const motionScope = createMotionScope();
+
+  function getHostWindow() {
+    return doc?.defaultView || (typeof window !== "undefined" ? window : null);
+  }
+
+  function cancelPendingFocusRaf() {
+    if (pendingFocusRafId === null) return;
+    const cancelRaf = doc?.defaultView?.cancelAnimationFrame || globalThis.cancelAnimationFrame;
+    if (typeof cancelRaf === "function") {
+      try {
+        cancelRaf(pendingFocusRafId);
+      } catch {
+        // Ignore cancellation errors during teardown
+      }
+    }
+    pendingFocusRafId = null;
+  }
+
+  function trackTimer(fn, delayMs) {
+    const timer = setTimeout(() => {
+      activeTimers.delete(timer);
+      if (!destroyed) fn();
+    }, delayMs);
+    timer?.unref?.();
+    activeTimers.add(timer);
+    return timer;
+  }
+
+  function clearTrackedTimer(timer) {
+    if (!timer) return;
+    clearTimeout(timer);
+    activeTimers.delete(timer);
+  }
+
+  function clearAllTimersAndAnimations() {
+    cancelPendingFocusRaf();
+    clearTrackedTimer(toastDismissTimer);
+    toastDismissTimer = null;
+    activeToastExitHandle = null;
+    for (const timer of Array.from(activeTimers)) {
+      clearTimeout(timer);
+    }
+    activeTimers.clear();
+    motionScope.cancelAll();
+  }
+
+  function cleanupActiveView() {
+    const cleanups = activeViewCleanups;
+    activeViewCleanups = [];
+    activeViewSyncHooks = [];
+    activeViewRoot = null;
+    activeViewKind = null;
+    for (const fn of cleanups) {
+      try {
+        fn();
+      } catch {
+        // Keep teardown resilient across view cleanups
+      }
+    }
+  }
 
   function hydrateInnovationFiltersFromRoute(targetRoute) {
     if (!String(targetRoute || "").startsWith("#/innovations")) return;
@@ -104,6 +199,19 @@ export async function mountWorkbench({
     if (doc?.documentElement) {
       doc.documentElement.setAttribute("data-theme", theme);
     }
+    return theme;
+  }
+
+  function routeKind() {
+    if (route.startsWith("#/insights")) return "insights";
+    if (route.startsWith("#/innovations")) return "innovations";
+    if (route.startsWith("#/paper/")) return "paper";
+    return "daily";
+  }
+
+  function getValidBasketPaperIds() {
+    const known = new Set((decryptedPayload?.papers || []).map((p) => p.paper_id));
+    return stateStore.getState().contrastBasketIds.filter((id) => known.has(id));
   }
 
   async function ensureEnvelope() {
@@ -113,13 +221,130 @@ export async function mountWorkbench({
     return vaultEnvelope;
   }
 
-  function lockVault() {
-    clearPersistedVaultKey(storage);
-    decryptedPayload = null;
-    draftPassphrase = "";
-    rememberDevice = false;
-    unlockError = "";
-    render();
+  function dismissToast({ immediate = false } = {}) {
+    clearTrackedTimer(toastDismissTimer);
+    toastDismissTimer = null;
+    if (activeToastExitHandle) {
+      motionScope.cancel(activeToastExitHandle);
+      activeToastExitHandle = null;
+    }
+    const toastRegion = unlockedShell?.toastRegionEl;
+    if (!toastRegion) return;
+    const existingToast = toastRegion.querySelector?.('[data-role="toast"]');
+    if (!existingToast || immediate) {
+      toastRegion.replaceChildren();
+      return;
+    }
+    activeToastExitHandle = motionScope.track(
+      animateExit(
+        existingToast,
+        {
+          opacity: [1, 0],
+          transform: ["translateY(0px) scale(1)", "translateY(8px) scale(0.98)"],
+        },
+        {
+          duration: 160,
+          win: getHostWindow(),
+          onComplete() {
+            activeToastExitHandle = null;
+            if (existingToast.parentNode === toastRegion) {
+              toastRegion.replaceChildren();
+            }
+          },
+        }
+      )
+    );
+  }
+
+  function showToast({
+    message,
+    tone = "cobalt",
+    actionLabel = "",
+    actionId = "toast-action",
+    onAction = null,
+    durationMs = toastDurationMs,
+  }) {
+    if (destroyed || !unlockedShell?.toastRegionEl) return;
+    dismissToast({ immediate: true });
+
+    const toastButtons = [];
+    if (actionLabel && typeof onAction === "function") {
+      toastButtons.push(
+        el(doc, "button", {
+          type: "button",
+          className: "btn toast-action-btn",
+          dataset: { action: actionId },
+          textContent: actionLabel,
+          onClick: () => {
+            dismissToast({ immediate: true });
+            onAction();
+          },
+        })
+      );
+    }
+
+    toastButtons.push(
+      el(doc, "button", {
+        type: "button",
+        className: "toast-close-btn",
+        "aria-label": "关闭提示",
+        dataset: { action: "dismiss-toast" },
+        textContent: "×",
+        onClick: () => dismissToast(),
+      })
+    );
+
+    const toastCard = el(
+      doc,
+      "div",
+      {
+        className: `toast-card toast-tone-${tone}`,
+        role: "status",
+        dataset: { role: "toast", tone },
+      },
+      [
+        el(doc, "span", { className: "toast-message", textContent: message }),
+        el(doc, "div", { className: "toast-actions" }, toastButtons),
+      ]
+    );
+
+    unlockedShell.toastRegionEl.replaceChildren(toastCard);
+    motionScope.track(
+      animateElement(
+        toastCard,
+        {
+          opacity: [0, 1],
+          transform: ["translateY(10px) scale(0.98)", "translateY(0px) scale(1)"],
+        },
+        { win: getHostWindow() }
+      )
+    );
+
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      toastDismissTimer = trackTimer(() => {
+        dismissToast();
+      }, durationMs);
+    }
+  }
+
+  function showBasketToast(paperId, added) {
+    const count = stateStore.getState().contrastBasketIds.length;
+    const paper = (decryptedPayload?.papers || []).find((item) => item.paper_id === paperId);
+    const shortTitle = paper?.title_zh
+      ? paper.title_zh.length > 18
+        ? `${paper.title_zh.slice(0, 18)}…`
+        : paper.title_zh
+      : "";
+    const verb = added ? "已加入对比篮" : "已移出对比篮";
+    const message = shortTitle ? `${verb}（${count} 篇）：${shortTitle}` : `${verb}（当前 ${count} 篇）`;
+
+    showToast({
+      message,
+      tone: "cobalt",
+      actionLabel: count > 0 ? "一键对比" : "",
+      actionId: "toast-open-synthesis",
+      onAction: count > 0 ? () => openSynthesisTable(stateStore.getState().contrastBasketIds) : null,
+    });
   }
 
   function handleExportState() {
@@ -132,121 +357,405 @@ export async function mountWorkbench({
     return jsonText;
   }
 
-  function renderControls() {
-    const currentState = stateStore.getState();
-    const controls = [];
+  function handleToggleTheme() {
+    const nextTheme = stateStore.toggleTheme();
+    runViewTransition(doc, () => {
+      syncDocumentTheme();
+      const label = nextTheme === "light" ? "切换深色" : "切换浅色";
+      if (unlockedShell?.themeToggleBtn) {
+        unlockedShell.themeToggleBtn.textContent = label;
+      }
+      if (lockedShell?.themeToggleBtn) {
+        lockedShell.themeToggleBtn.textContent = label;
+      }
+      if (activeViewRoot) {
+        refreshMermaidDiagrams(doc, activeViewRoot);
+      }
+    });
+  }
 
-    if (decryptedPayload) {
-      const fileInput = el(doc, "input", {
-        type: "file",
-        accept: "application/json,.json",
-        style: "display:none",
-        dataset: { role: "import-state-input" },
-        onChange: async (evt) => {
-          const file = evt.target?.files?.[0];
-          if (!file || typeof file.text !== "function") return;
-          try {
-            const rawJson = await file.text();
-            if (destroyed) return;
-            stateStore.importBackupJson(rawJson);
-            syncDocumentTheme();
-            render();
-          } catch {
-            // Keep existing valid state intact if imported JSON is invalid
+  function handleToggleSidebar() {
+    stateStore.toggleSidebarCollapsed();
+    syncShellChrome({ animateNav: true });
+  }
+
+  function lockVault() {
+    shortcutController.detach();
+    clearPersistedVaultKey(storage);
+    dismissToast({ immediate: true });
+    cleanupActiveView();
+    clearAllTimersAndAnimations();
+    decryptedPayload = null;
+    unlockedShell = null;
+    draftPassphrase = "";
+    rememberDevice = false;
+    unlockError = "";
+    dailyStatusFilter = "all";
+    pendingUnlockReveal = false;
+    pendingFocusInnovationSearch = false;
+    renderLockedScreen();
+  }
+
+  function openSynthesisTable(paperIds = []) {
+    const deduped = Array.from(
+      new Set(
+        (Array.isArray(paperIds) ? paperIds : [])
+          .map((id) => String(id || "").trim())
+          .filter(Boolean)
+      )
+    );
+    insightsViewState = {
+      ...insightsViewState,
+      activeTab: "synthesis",
+      selectedPaperIds: deduped,
+      synthesisInitialized: deduped.length > 0,
+    };
+    navigateTo("#/insights");
+  }
+
+  function syncMountedViewStateInPlace(readerState, { changeType = "bulk", paperId = "" } = {}) {
+    for (const syncHook of activeViewSyncHooks) {
+      try {
+        const handled = syncHook(readerState, { changeType, paperId });
+        if (handled === true) return true;
+      } catch {
+        // Fall back to full remount if a view sync hook throws
+      }
+    }
+    return activeViewKind === "innovations";
+  }
+
+  function handleStateUpdate(changeType, paperId = "") {
+    const nextState = stateStore.getState();
+    syncShellChrome({ animateNav: false });
+
+    if (changeType === "basket") {
+      if (unlockedShell?.basketCountBtn) {
+        motionScope.track(animatePop(unlockedShell.basketCountBtn, { scale: 1.09, win: getHostWindow() }));
+      }
+      const added = nextState.contrastBasketIds.includes(paperId);
+      showBasketToast(paperId, added);
+    }
+
+    const handledInPlace = syncMountedViewStateInPlace(nextState, { changeType, paperId });
+    if (!handledInPlace && decryptedPayload) {
+      mountActiveView();
+    }
+  }
+
+  function createSharedActions() {
+    return {
+      onToggleDomain(domainId) {
+        stateStore.toggleDomain(domainId);
+        handleStateUpdate("domain");
+      },
+      onClearDomains() {
+        stateStore.clearDomains();
+        handleStateUpdate("domain");
+      },
+      onToggleRead(paperId) {
+        stateStore.toggleRead(paperId);
+        handleStateUpdate("read", paperId);
+      },
+      onToggleStar(paperId) {
+        stateStore.toggleStar(paperId);
+        handleStateUpdate("star", paperId);
+      },
+      onToggleBasket(paperId) {
+        stateStore.toggleBasket(paperId);
+        handleStateUpdate("basket", paperId);
+      },
+      onOpenPaper(paperId) {
+        navigateTo(`#/paper/${encodeURIComponent(paperId)}`);
+      },
+      onBackToDaily() {
+        navigateTo("#/daily");
+      },
+      onDrillInnovations(filters = {}) {
+        innovationFilterState = {
+          ...createEmptyInnovationFilters(),
+          ...filters,
+        };
+        navigateTo("#/innovations");
+      },
+      onFocusInnovation(innovationId) {
+        navigateTo(`#/innovations?focus=${encodeURIComponent(innovationId)}`);
+      },
+      onOpenSynthesis(paperIds = []) {
+        openSynthesisTable(paperIds);
+      },
+      onFocusInnovationSearch() {
+        focusInnovationSearch();
+      },
+      onToggleSidebar() {
+        handleToggleSidebar();
+      },
+      onToggleTheme() {
+        handleToggleTheme();
+      },
+      onShowToast(options) {
+        showToast(options);
+      },
+      onDismissToast() {
+        dismissToast();
+      },
+    };
+  }
+
+  function renderActiveRouteView() {
+    const sharedActions = createSharedActions();
+    const viewCleanups = [];
+    const viewSyncHooks = [];
+    const viewMountHooks = [];
+    const registerCleanup = (fn) => {
+      if (typeof fn === "function") viewCleanups.push(fn);
+    };
+    const registerStateSync = (fn) => {
+      if (typeof fn === "function") viewSyncHooks.push(fn);
+    };
+    const registerMount = (fn) => {
+      if (typeof fn === "function") viewMountHooks.push(fn);
+    };
+    const shellHooks = {
+      registerCleanup,
+      registerStateSync,
+      registerMount,
+      showToast,
+      dismissToast,
+      overlayRegion: unlockedShell?.overlayRegionEl || null,
+    };
+
+    const justUnlocked = pendingUnlockReveal;
+    pendingUnlockReveal = false;
+
+    let element;
+    const kind = routeKind();
+
+    if (kind === "insights") {
+      element = renderInsightsView({
+        doc,
+        payload: decryptedPayload,
+        insightsState: insightsViewState,
+        onUpdateInsightsState(nextState) {
+          insightsViewState = nextState;
+        },
+        readerState: stateStore.getState(),
+        actions: sharedActions,
+        ...shellHooks,
+      });
+    } else if (kind === "innovations") {
+      element = renderInnovationsView({
+        doc,
+        payload: decryptedPayload,
+        filterState: innovationFilterState,
+        onUpdateFilterState(nextState) {
+          innovationFilterState = nextState;
+        },
+        actions: sharedActions,
+        ...shellHooks,
+      });
+    } else if (kind === "paper") {
+      const rawId = route.slice("#/paper/".length).split("?")[0];
+      const paperId = decodeURIComponent(rawId);
+      element = renderPaperReportView({
+        doc,
+        payload: decryptedPayload,
+        paperId,
+        readerState: stateStore.getState(),
+        actions: sharedActions,
+        ...shellHooks,
+      });
+    } else {
+      element = renderDailyFeedView({
+        doc,
+        payload: decryptedPayload,
+        readerState: stateStore.getState(),
+        dailyStatusFilter,
+        onChangeDailyStatusFilter(nextStatus) {
+          if (nextStatus === "all" || nextStatus === "unread" || nextStatus === "starred") {
+            dailyStatusFilter = nextStatus;
           }
         },
+        justUnlocked,
+        actions: sharedActions,
+        ...shellHooks,
       });
-
-      controls.push(
-        el(doc, "button", {
-          type: "button",
-          className: "btn btn-active-basket",
-          dataset: { role: "basket-count", action: "open-basket-synthesis" },
-          title: "一键展开对比篮文献的多篇横向对比表",
-          textContent: `对比篮 ${currentState.contrastBasketIds.length}`,
-          onClick: () => openSynthesisTable(currentState.contrastBasketIds),
-        }),
-        el(doc, "button", {
-          type: "button",
-          className: "btn",
-          dataset: { action: "export-state" },
-          textContent: "导出本地记录",
-          onClick: () => handleExportState(),
-        }),
-        el(doc, "button", {
-          type: "button",
-          className: "btn",
-          dataset: { action: "import-state" },
-          textContent: "导入本地记录",
-          onClick: () => fileInput.click(),
-        }),
-        fileInput
-      );
     }
 
-    controls.push(
-      el(doc, "button", {
-        type: "button",
-        className: "btn",
-        dataset: { action: "toggle-theme" },
-        textContent: currentState.theme === "light" ? "切换深色" : "切换浅色",
-        onClick: () => {
-          stateStore.toggleTheme();
-          syncDocumentTheme();
-          render();
-        },
-      })
-    );
+    return {
+      kind,
+      element,
+      cleanups: viewCleanups,
+      syncHooks: viewSyncHooks,
+      mountHooks: viewMountHooks,
+    };
+  }
 
-    if (decryptedPayload) {
-      controls.push(
-        el(doc, "button", {
-          type: "button",
-          className: "btn",
-          dataset: { action: "lock-vault" },
-          textContent: "锁定工作台",
-          onClick: () => lockVault(),
-        })
-      );
+  function mountActiveView() {
+    if (destroyed || !decryptedPayload || !unlockedShell) return;
+    cleanupActiveView();
+    const { kind, element, cleanups, syncHooks, mountHooks } = renderActiveRouteView();
+    activeViewKind = kind;
+    activeViewRoot = element;
+    activeViewCleanups = cleanups;
+    activeViewSyncHooks = syncHooks;
+    unlockedShell.mainContainerEl.className = `app-main app-main-${kind}`;
+    unlockedShell.mainContainerEl.replaceChildren(element);
+    for (const onMount of mountHooks || []) {
+      try {
+        onMount();
+      } catch {
+        // Keep view mount resilient across animation/browser edge cases
+      }
+    }
+  }
+
+  function syncShellChrome({ animateNav = true } = {}) {
+    const currentState = stateStore.getState();
+    syncDocumentTheme();
+
+    if (!unlockedShell) {
+      if (lockedShell?.themeToggleBtn) {
+        lockedShell.themeToggleBtn.textContent =
+          currentState.theme === "light" ? "切换深色" : "切换浅色";
+      }
+      return;
     }
 
-    return el(doc, "div", { className: "masthead-controls" }, controls);
-  }
+    const collapsed = Boolean(currentState.sidebarCollapsed);
+    unlockedShell.shellEl.classList.toggle("is-sidebar-collapsed", collapsed);
+    unlockedShell.shellEl.dataset.sidebarCollapsed = String(collapsed);
+    unlockedShell.collapseBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    const collapseLabel = collapsed ? "展开侧边栏" : "折叠侧边栏";
+    unlockedShell.collapseBtn.setAttribute("aria-label", collapseLabel);
+    unlockedShell.collapseBtn.setAttribute("title", collapseLabel);
 
-  function renderMasthead() {
-    return el(doc, "header", { className: "masthead" }, [
-      el(doc, "h1", { className: "masthead-title" }, [
-        el(doc, "a", {
-          href: "#/daily",
-          className: "masthead-home-link",
-          dataset: { action: "go-home" },
-          onClick: (evt) => {
-            evt.preventDefault();
-            navigateTo("#/daily");
-          },
-        }, [
-          el(doc, "span", { className: "brand-mark", "aria-hidden": "true", textContent: "✻" }),
-          "PaperRadar",
-        ]),
-      ]),
-      el(doc, "p", { className: "masthead-subtitle", textContent: "私密学术晨读与创新脉络工作台" }),
-    ]);
-  }
+    const basketCount = currentState.contrastBasketIds.length;
+    unlockedShell.basketCountBtn.textContent = `对比篮 ${basketCount}`;
+    unlockedShell.basketCountBtn.classList.toggle("has-items", basketCount > 0);
+    unlockedShell.themeToggleBtn.textContent =
+      currentState.theme === "light" ? "切换深色" : "切换浅色";
 
-  function routeKind() {
-    if (route.startsWith("#/insights")) return "insights";
-    if (route.startsWith("#/innovations")) return "innovations";
-    if (route.startsWith("#/paper/")) return "paper";
-    return "daily";
-  }
-
-  function renderPrimaryNav() {
-    if (!decryptedPayload) return null;
     const isDaily = route === "" || route === "#" || route.startsWith("#/daily");
     const isInnovations = route.startsWith("#/innovations");
     const isInsights = route.startsWith("#/insights");
 
-    return el(
+    const tabEntries = [
+      [unlockedShell.navTabs.daily, isDaily],
+      [unlockedShell.navTabs.innovations, isInnovations],
+      [unlockedShell.navTabs.insights, isInsights],
+    ];
+
+    let activeTab = null;
+    for (const [tabEl, active] of tabEntries) {
+      tabEl.classList.toggle("is-active", active);
+      if (active) {
+        tabEl.setAttribute("aria-current", "page");
+        activeTab = tabEl;
+      } else {
+        tabEl.removeAttribute("aria-current");
+      }
+    }
+
+    motionScope.track(
+      moveSpringIndicator(unlockedShell.navIndicatorEl, activeTab, unlockedShell.primaryNavEl, {
+        win: getHostWindow(),
+        immediate: !animateNav,
+      })
+    );
+  }
+
+  function buildUnlockedShell() {
+    const currentState = stateStore.getState();
+    const brandMarkEl = createBrandMark(doc);
+
+    const homeLink = el(
+      doc,
+      "a",
+      {
+        href: "#/daily",
+        className: "masthead-home-link",
+        dataset: { action: "go-home" },
+        onMouseEnter: () => {
+          motionScope.track(triggerBrandMorph(brandMarkEl, { win: getHostWindow() }));
+        },
+        onClick: (evt) => {
+          evt.preventDefault();
+          navigateTo("#/daily");
+        },
+      },
+      [
+        brandMarkEl,
+        el(doc, "span", { className: "masthead-wordmark", textContent: "PaperRadar" }),
+      ]
+    );
+
+    const collapseBtn = el(
+      doc,
+      "button",
+      {
+        type: "button",
+        className: "btn sidebar-collapse-btn",
+        dataset: { action: "toggle-sidebar" },
+        "aria-expanded": currentState.sidebarCollapsed ? "false" : "true",
+        "aria-label": currentState.sidebarCollapsed ? "展开侧边栏" : "折叠侧边栏",
+        title: currentState.sidebarCollapsed ? "展开侧边栏" : "折叠侧边栏",
+        onClick: () => handleToggleSidebar(),
+      },
+      [createSidebarCollapseIcon(doc)]
+    );
+
+    const masthead = el(doc, "header", { className: "masthead" }, [
+      el(doc, "div", { className: "masthead-bar" }, [
+        el(doc, "h1", { className: "masthead-title" }, [homeLink]),
+        collapseBtn,
+      ]),
+      el(doc, "p", { className: "masthead-subtitle", textContent: "私密学术晨读与创新脉络工作台" }),
+    ]);
+
+    const navIndicatorEl = el(doc, "span", {
+      className: "nav-indicator",
+      "aria-hidden": "true",
+      dataset: { role: "nav-indicator", visible: "false" },
+    });
+
+    const dailyTab = el(doc, "a", {
+      href: "#/daily",
+      className: "view-tab",
+      title: "晨读刊流",
+      dataset: { action: "nav-daily", shortLabel: "刊" },
+      textContent: "晨读刊流",
+      onClick: (evt) => {
+        evt.preventDefault();
+        navigateTo("#/daily");
+      },
+    });
+
+    const innovationsTab = el(doc, "a", {
+      href: "#/innovations",
+      className: "view-tab",
+      title: "原子创新点检索",
+      dataset: { action: "nav-innovations", shortLabel: "点" },
+      textContent: "原子创新点检索",
+      onClick: (evt) => {
+        evt.preventDefault();
+        navigateTo("#/innovations");
+      },
+    });
+
+    const insightsTab = el(doc, "a", {
+      href: "#/insights",
+      className: "view-tab",
+      title: "规律洞察与对比",
+      dataset: { action: "nav-insights", shortLabel: "察" },
+      textContent: "规律洞察与对比",
+      onClick: (evt) => {
+        evt.preventDefault();
+        navigateTo("#/insights");
+      },
+    });
+
+    const primaryNavEl = el(
       doc,
       "nav",
       {
@@ -254,45 +763,191 @@ export async function mountWorkbench({
         "aria-label": "核心工作台视图切换",
         dataset: { role: "primary-nav" },
       },
+      [navIndicatorEl, dailyTab, innovationsTab, insightsTab]
+    );
+
+    const fileInput = el(doc, "input", {
+      type: "file",
+      accept: "application/json,.json",
+      style: "display:none",
+      dataset: { role: "import-state-input" },
+      onChange: async (evt) => {
+        const file = evt.target?.files?.[0];
+        if (!file || typeof file.text !== "function") return;
+        try {
+          const rawJson = await file.text();
+          if (destroyed) return;
+          applyImportedState(rawJson);
+        } catch {
+          // Keep existing valid state intact if imported JSON is invalid
+        }
+      },
+    });
+
+    const basketCountBtn = el(doc, "button", {
+      type: "button",
+      className: "btn btn-active-basket",
+      dataset: { role: "basket-count", action: "open-basket-synthesis" },
+      title: "一键展开对比篮文献的多篇横向对比表",
+      textContent: `对比篮 ${currentState.contrastBasketIds.length}`,
+      onClick: () => openSynthesisTable(stateStore.getState().contrastBasketIds),
+    });
+
+    const themeToggleBtn = el(doc, "button", {
+      type: "button",
+      className: "btn",
+      dataset: { action: "toggle-theme" },
+      textContent: currentState.theme === "light" ? "切换深色" : "切换浅色",
+      onClick: () => handleToggleTheme(),
+    });
+
+    const shortcutHelpBtn = el(
+      doc,
+      "button",
+      {
+        type: "button",
+        className: "btn sidebar-shortcut-btn",
+        dataset: { action: "toggle-shortcut-help" },
+        title: "查看键盘快捷键（?）",
+        "aria-label": "查看键盘快捷键",
+        onClick: () => shortcutController.toggleHelpModal(),
+      },
       [
-        el(doc, "a", {
-          href: "#/daily",
-          className: isDaily ? "view-tab is-active" : "view-tab",
-          "aria-current": isDaily ? "page" : undefined,
-          dataset: { action: "nav-daily" },
-          textContent: "晨读刊流",
-          onClick: (evt) => {
-            evt.preventDefault();
-            navigateTo("#/daily");
-          },
-        }),
-        el(doc, "a", {
-          href: "#/innovations",
-          className: isInnovations ? "view-tab is-active" : "view-tab",
-          "aria-current": isInnovations ? "page" : undefined,
-          dataset: { action: "nav-innovations" },
-          textContent: "原子创新点检索",
-          onClick: (evt) => {
-            evt.preventDefault();
-            navigateTo("#/innovations");
-          },
-        }),
-        el(doc, "a", {
-          href: "#/insights",
-          className: isInsights ? "view-tab is-active" : "view-tab",
-          "aria-current": isInsights ? "page" : undefined,
-          dataset: { action: "nav-insights" },
-          textContent: "规律洞察与对比",
-          onClick: (evt) => {
-            evt.preventDefault();
-            navigateTo("#/insights");
-          },
-        }),
+        el(doc, "span", { className: "sidebar-shortcut-label", textContent: "快捷键" }),
+        el(doc, "kbd", { className: "kbd-cap kbd-cap-subtle", textContent: "?" }),
       ]
     );
+
+    const controlsEl = el(doc, "div", { className: "masthead-controls" }, [
+      basketCountBtn,
+      el(doc, "button", {
+        type: "button",
+        className: "btn",
+        dataset: { action: "export-state" },
+        textContent: "导出本地记录",
+        onClick: () => handleExportState(),
+      }),
+      el(doc, "button", {
+        type: "button",
+        className: "btn",
+        dataset: { action: "import-state" },
+        textContent: "导入本地记录",
+        onClick: () => fileInput.click(),
+      }),
+      fileInput,
+      themeToggleBtn,
+      el(doc, "button", {
+        type: "button",
+        className: "btn",
+        dataset: { action: "lock-vault" },
+        textContent: "锁定工作台",
+        onClick: () => lockVault(),
+      }),
+      shortcutHelpBtn,
+    ]);
+
+    const sidebarEl = el(
+      doc,
+      "aside",
+      {
+        className: "app-sidebar",
+        dataset: { role: "sidebar" },
+      },
+      [masthead, primaryNavEl, controlsEl]
+    );
+
+    const mainContainerEl = el(doc, "div", {
+      className: `app-main app-main-${routeKind()}`,
+      dataset: { role: "main-container" },
+    });
+
+    const toastRegionEl = el(doc, "div", {
+      className: "toast-region",
+      "aria-live": "polite",
+      "aria-atomic": "false",
+      dataset: { role: "toast-region" },
+    });
+
+    const overlayRegionEl = el(doc, "div", {
+      className: "overlay-region",
+      dataset: { role: "overlay-region" },
+    });
+
+    const shellEl = el(
+      doc,
+      "div",
+      {
+        className: currentState.sidebarCollapsed
+          ? "workbench-shell is-sidebar-collapsed"
+          : "workbench-shell",
+        dataset: {
+          role: "workbench-shell",
+          sidebarCollapsed: String(Boolean(currentState.sidebarCollapsed)),
+        },
+      },
+      [sidebarEl, mainContainerEl, toastRegionEl, overlayRegionEl]
+    );
+
+    return {
+      shellEl,
+      sidebarEl,
+      brandMarkEl,
+      collapseBtn,
+      primaryNavEl,
+      navIndicatorEl,
+      navTabs: {
+        daily: dailyTab,
+        innovations: innovationsTab,
+        insights: insightsTab,
+      },
+      basketCountBtn,
+      themeToggleBtn,
+      mainContainerEl,
+      toastRegionEl,
+      overlayRegionEl,
+    };
   }
 
-  function renderUnlockScreen() {
+  function renderLockedScreen() {
+    if (destroyed) return;
+    syncDocumentTheme();
+    const currentState = stateStore.getState();
+    const brandMarkEl = createBrandMark(doc);
+
+    const masthead = el(doc, "header", { className: "masthead" }, [
+      el(doc, "h1", { className: "masthead-title" }, [
+        el(
+          doc,
+          "a",
+          {
+            href: "#/daily",
+            className: "masthead-home-link",
+            dataset: { action: "go-home" },
+            onMouseEnter: () => {
+              motionScope.track(triggerBrandMorph(brandMarkEl, { win: getHostWindow() }));
+            },
+            onClick: (evt) => {
+              evt.preventDefault();
+              navigateTo("#/daily");
+            },
+          },
+          [
+            brandMarkEl,
+            el(doc, "span", { className: "masthead-wordmark", textContent: "PaperRadar" }),
+          ]
+        ),
+      ]),
+      el(doc, "p", { className: "masthead-subtitle", textContent: "私密学术晨读与创新脉络工作台" }),
+    ]);
+
+    const themeToggleBtn = el(doc, "button", {
+      type: "button",
+      className: "btn",
+      dataset: { action: "toggle-theme" },
+      textContent: currentState.theme === "light" ? "切换深色" : "切换浅色",
+      onClick: () => handleToggleTheme(),
+    });
+
     const passInput = el(doc, "input", {
       type: "password",
       name: "passphrase",
@@ -314,6 +969,22 @@ export async function mountWorkbench({
       },
     });
     rememberCheckbox.checked = rememberDevice;
+
+    const errorHost = el(doc, "div", { className: "unlock-error-slot" });
+    const renderUnlockError = () => {
+      if (unlockError) {
+        errorHost.replaceChildren(
+          el(doc, "p", {
+            className: "unlock-error",
+            dataset: { role: "unlock-error" },
+            textContent: unlockError,
+          })
+        );
+      } else {
+        errorHost.replaceChildren();
+      }
+    };
+    renderUnlockError();
 
     const form = el(
       doc,
@@ -341,12 +1012,12 @@ export async function mountWorkbench({
             decryptedPayload = payload;
             draftPassphrase = "";
             unlockError = "";
-            render();
+            mountUnlockedExperience({ useTransition: true });
           } catch {
             if (destroyed) return;
             decryptedPayload = null;
             unlockError = "主密码校验未通过，密文包未被解密。请核对主密码后重试。";
-            render();
+            renderUnlockError();
           }
         },
       },
@@ -356,13 +1027,7 @@ export async function mountWorkbench({
           rememberCheckbox,
           "在这台受信任设备记住解锁密钥",
         ]),
-        unlockError
-          ? el(doc, "p", {
-              className: "unlock-error",
-              dataset: { role: "unlock-error" },
-              textContent: unlockError,
-            })
-          : null,
+        errorHost,
         el(doc, "button", {
           type: "submit",
           className: "btn btn-primary",
@@ -371,35 +1036,102 @@ export async function mountWorkbench({
       ]
     );
 
-    return el(doc, "section", { className: "unlock-desk", dataset: { role: "unlock-screen" } }, [
-      el(doc, "h2", { className: "unlock-heading", textContent: "解锁私密文献库" }),
-      el(doc, "p", {
-        className: "unlock-lead",
-        textContent: "所有文献索引与构思脉络报告均以 AES-256-GCM 密文存储，仅在本地内存中即时解密渲染。",
-      }),
-      form,
-    ]);
-  }
-
-  function openSynthesisTable(paperIds = []) {
-    const deduped = Array.from(
-      new Set(
-        (Array.isArray(paperIds) ? paperIds : [])
-          .map((id) => String(id || "").trim())
-          .filter(Boolean)
-      )
+    const unlockScreen = el(
+      doc,
+      "section",
+      { className: "unlock-desk", dataset: { role: "unlock-screen" } },
+      [
+        el(doc, "h2", { className: "unlock-heading", textContent: "解锁私密文献库" }),
+        el(doc, "p", {
+          className: "unlock-lead",
+          textContent: "所有文献索引与构思脉络报告均以 AES-256-GCM 密文存储，仅在本地内存中即时解密渲染。",
+        }),
+        form,
+      ]
     );
-    insightsViewState = {
-      ...insightsViewState,
-      activeTab: "synthesis",
-      selectedPaperIds: deduped,
-      synthesisInitialized: deduped.length > 0,
-    };
-    navigateTo("#/insights");
+
+    const shellEl = el(doc, "div", { className: "workbench-shell is-locked" }, [
+      el(doc, "div", { className: "locked-topbar" }, [
+        masthead,
+        el(doc, "div", { className: "masthead-controls" }, [themeToggleBtn]),
+      ]),
+      unlockScreen,
+    ]);
+
+    lockedShell = { shellEl, themeToggleBtn, brandMarkEl };
+    unlockedShell = null;
+    root.replaceChildren(shellEl);
   }
 
-  function navigateTo(nextHash) {
-    const previousPath = route.split("?")[0];
+  function mountUnlockedExperience({ useTransition = false } = {}) {
+    if (destroyed || !decryptedPayload) return;
+
+    const applyMount = () => {
+      lockedShell = null;
+      if (!unlockedShell) {
+        unlockedShell = buildUnlockedShell();
+        root.replaceChildren(unlockedShell.shellEl);
+      }
+      pendingUnlockReveal = true;
+      mountActiveView();
+      syncShellChrome({ animateNav: false });
+      shortcutController.attach();
+      motionScope.track(triggerBrandMorph(unlockedShell.brandMarkEl, { win: getHostWindow() }));
+    };
+
+    if (useTransition) {
+      runViewTransition(doc, applyMount);
+    } else {
+      applyMount();
+    }
+  }
+
+  function applyImportedState(rawJson) {
+    stateStore.importBackupJson(rawJson);
+    syncShellChrome({ animateNav: false });
+    if (decryptedPayload && unlockedShell) {
+      const handled = syncMountedViewStateInPlace(stateStore.getState(), { changeType: "bulk" });
+      if (!handled) {
+        mountActiveView();
+      }
+    }
+  }
+
+  function scheduleInnovationSearchFocus() {
+    if (destroyed || activeViewKind !== "innovations" || !activeViewRoot) return false;
+    const targetInput = activeViewRoot.querySelector('[data-role="innovation-search-input"]');
+    if (!targetInput) return false;
+
+    const applyFocus = () => {
+      pendingFocusRafId = null;
+      if (destroyed || activeViewKind !== "innovations" || !activeViewRoot) return;
+      const liveInput = activeViewRoot.querySelector('[data-role="innovation-search-input"]');
+      if (!liveInput) return;
+      liveInput.focus?.();
+    };
+
+    const raf = doc?.defaultView?.requestAnimationFrame || globalThis.requestAnimationFrame;
+    if (typeof raf === "function") {
+      cancelPendingFocusRaf();
+      pendingFocusRafId = raf(applyFocus);
+    } else {
+      applyFocus();
+    }
+    return true;
+  }
+
+  function focusInnovationSearch() {
+    if (!decryptedPayload || destroyed) return;
+    if (routeKind() === "innovations" && scheduleInnovationSearchFocus()) {
+      return;
+    }
+    pendingFocusInnovationSearch = true;
+    navigateTo("#/innovations");
+  }
+
+  function navigateTo(nextHash, { useTransition = true } = {}) {
+    const previousRoute = route;
+    const previousPath = previousRoute.split("?")[0];
     route = nextHash || "#/daily";
     const pathChanged = route.split("?")[0] !== previousPath;
     hydrateInnovationFiltersFromRoute(route);
@@ -407,131 +1139,73 @@ export async function mountWorkbench({
     if (typeof window !== "undefined" && window.location && window.location.hash !== route) {
       window.location.hash = route;
     }
-    render();
-    if (pathChanged && typeof window !== "undefined" && typeof window.scrollTo === "function") {
-      window.scrollTo(0, 0);
-    }
-  }
 
-  function renderActiveRoute() {
-    const sharedActions = {
-      onToggleDomain(domainId) {
-        stateStore.toggleDomain(domainId);
-        render();
-      },
-      onClearDomains() {
-        stateStore.clearDomains();
-        render();
-      },
-      onToggleRead(paperId) {
-        stateStore.toggleRead(paperId);
-        render();
-      },
-      onToggleStar(paperId) {
-        stateStore.toggleStar(paperId);
-        render();
-      },
-      onToggleBasket(paperId) {
-        stateStore.toggleBasket(paperId);
-        render();
-      },
-      onOpenPaper(paperId) {
-        navigateTo(`#/paper/${encodeURIComponent(paperId)}`);
-      },
-      onBackToDaily() {
-        navigateTo("#/daily");
-      },
-      onDrillInnovations(filters = {}) {
-        innovationFilterState = {
-          ...createEmptyInnovationFilters(),
-          ...filters,
-        };
-        navigateTo("#/innovations");
-      },
-      onFocusInnovation(innovationId) {
-        navigateTo(`#/innovations?focus=${encodeURIComponent(innovationId)}`);
-      },
-      onOpenSynthesis(paperIds = []) {
-        openSynthesisTable(paperIds);
-      },
+    if (!decryptedPayload) {
+      if (!lockedShell) renderLockedScreen();
+      return;
+    }
+
+    const applyNavigation = () => {
+      if (!unlockedShell) {
+        unlockedShell = buildUnlockedShell();
+        root.replaceChildren(unlockedShell.shellEl);
+      }
+      mountActiveView();
+      syncShellChrome({ animateNav: true });
+      if (pathChanged) {
+        shortcutController.onRouteChange();
+      }
+      if (pendingFocusInnovationSearch && activeViewKind === "innovations") {
+        pendingFocusInnovationSearch = false;
+        scheduleInnovationSearchFocus();
+      }
+      if (pathChanged && unlockedShell?.brandMarkEl) {
+        motionScope.track(triggerBrandMorph(unlockedShell.brandMarkEl, { win: getHostWindow() }));
+      }
+      if (pathChanged) {
+        const navWin = getHostWindow();
+        if (typeof navWin?.scrollTo === "function") {
+          navWin.scrollTo(0, 0);
+        }
+      }
     };
 
-    if (route.startsWith("#/insights")) {
-      return renderInsightsView({
-        doc,
-        payload: decryptedPayload,
-        insightsState: insightsViewState,
-        onUpdateInsightsState(nextState) {
-          insightsViewState = nextState;
-        },
-        readerState: stateStore.getState(),
-        actions: sharedActions,
-      });
+    if (useTransition && pathChanged) {
+      runViewTransition(doc, applyNavigation, { win: getHostWindow() });
+    } else {
+      applyNavigation();
     }
-
-    if (route.startsWith("#/innovations")) {
-      return renderInnovationsView({
-        doc,
-        payload: decryptedPayload,
-        filterState: innovationFilterState,
-        onUpdateFilterState(nextState) {
-          innovationFilterState = nextState;
-        },
-        actions: sharedActions,
-      });
-    }
-
-    if (route.startsWith("#/paper/")) {
-      const rawId = route.slice("#/paper/".length).split("?")[0];
-      const paperId = decodeURIComponent(rawId);
-      return renderPaperReportView({
-        doc,
-        payload: decryptedPayload,
-        paperId,
-        readerState: stateStore.getState(),
-        actions: sharedActions,
-      });
-    }
-
-    return renderDailyFeedView({
-      doc,
-      payload: decryptedPayload,
-      readerState: stateStore.getState(),
-      actions: sharedActions,
-    });
   }
 
-  function render() {
-    if (destroyed) return;
-    syncDocumentTheme();
-
-    const shell = decryptedPayload
-      ? el(doc, "div", { className: "workbench-shell" }, [
-          el(doc, "aside", { className: "app-sidebar" }, [
-            renderMasthead(),
-            renderPrimaryNav(),
-            renderControls(),
-          ]),
-          el(doc, "div", { className: `app-main app-main-${routeKind()}` }, [renderActiveRoute()]),
-        ])
-      : el(doc, "div", { className: "workbench-shell is-locked" }, [
-          el(doc, "div", { className: "locked-topbar" }, [renderMasthead(), renderControls()]),
-          renderUnlockScreen(),
-        ]);
-
-    root.replaceChildren(shell);
-  }
+  const shortcutController = createKeyboardShortcutController({
+    doc,
+    isUnlocked: () => Boolean(!destroyed && decryptedPayload && unlockedShell),
+    getRouteKind: () => routeKind(),
+    getDailyCards: () =>
+      activeViewKind === "daily" && activeViewRoot
+        ? Array.from(activeViewRoot.querySelectorAll('[data-role="paper-card"]'))
+        : [],
+    getCurrentPaperId: () =>
+      activeViewKind === "paper" ? activeViewRoot?.dataset?.paperId || "" : "",
+    getOverlayHost: () => unlockedShell?.overlayRegionEl || null,
+    actions: createSharedActions(),
+  });
 
   const onWindowHashChange = () => {
     if (typeof window !== "undefined") {
-      route = window.location.hash || "#/daily";
-      hydrateInnovationFiltersFromRoute(route);
-      hydrateInsightsStateFromRoute(route);
-      render();
+      navigateTo(window.location.hash || "#/daily", { useTransition: true });
     }
   };
+
+  const onWindowResize = () => {
+    if (unlockedShell) {
+      syncShellChrome({ animateNav: false });
+    }
+  };
+
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("hashchange", onWindowHashChange);
+    window.addEventListener("resize", onWindowResize);
   }
 
   try {
@@ -546,7 +1220,11 @@ export async function mountWorkbench({
     // Fall back quietly to manual unlock screen if vault cannot be fetched yet
   }
 
-  render();
+  if (decryptedPayload) {
+    mountUnlockedExperience({ useTransition: false });
+  } else {
+    renderLockedScreen();
+  }
 
   return {
     getRoute() {
@@ -554,6 +1232,10 @@ export async function mountWorkbench({
     },
     setRoute(nextHash) {
       navigateTo(nextHash || "#/daily");
+    },
+    toggleSidebar() {
+      handleToggleSidebar();
+      return stateStore.getState().sidebarCollapsed;
     },
     openInnovations(filters = {}) {
       innovationFilterState = {
@@ -569,15 +1251,20 @@ export async function mountWorkbench({
       return handleExportState();
     },
     importStateJson(rawJson) {
-      stateStore.importBackupJson(rawJson);
-      syncDocumentTheme();
-      render();
+      applyImportedState(rawJson);
     },
     destroy() {
       destroyed = true;
+      shortcutController.destroy();
+      dismissToast({ immediate: true });
+      cleanupActiveView();
+      clearAllTimersAndAnimations();
       decryptedPayload = null;
+      unlockedShell = null;
+      lockedShell = null;
       if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
         window.removeEventListener("hashchange", onWindowHashChange);
+        window.removeEventListener("resize", onWindowResize);
       }
       root.replaceChildren();
     },

@@ -1,13 +1,34 @@
 import { el } from "../dom.js";
-import { renderMathElement, renderMermaidDiagram } from "../renderers.js";
 import {
+  animatePop,
+  bindScrollProgress,
+  createMotionScope,
+  prefersReducedMotion,
+} from "../motion.js";
+import { renderInlineRichText, renderMathElement, renderMermaidDiagram } from "../renderers.js";
+import {
+  createNeighborsDrawerControl,
   formatStars,
+  getPaperTriageState,
   normalizeAllInnovations,
   normalizeTargetKey,
+  syncPaperTriageButtons,
   verdictSealClass,
 } from "../shared.js";
 
-export function renderPaperReportView({ doc, payload, paperId, readerState, actions }) {
+function resolvePaperWindow(doc) {
+  return doc?.defaultView || (typeof window !== "undefined" ? window : null);
+}
+
+export function renderPaperReportView({
+  doc,
+  payload,
+  paperId,
+  readerState,
+  actions,
+  registerCleanup = null,
+  registerStateSync = null,
+}) {
   const allPapers = payload.papers || [];
   const paper = allPapers.find((item) => item.paper_id === paperId);
 
@@ -40,9 +61,7 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
     (payload.substantive_delta_verdicts || []).map((v) => [v.id, v.name])
   );
 
-  const isRead = (readerState.readPaperIds || []).includes(paper.paper_id);
-  const isStarred = (readerState.starredPaperIds || []).includes(paper.paper_id);
-  const inBasket = (readerState.contrastBasketIds || []).includes(paper.paper_id);
+  const initialTriage = getPaperTriageState(readerState, paper.paper_id);
 
   // Build reverse lineage index: targetKey -> other library papers attacking the same Prior Target
   const peersByTargetKey = new Map();
@@ -57,33 +76,82 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
     peersByTargetKey.set(key, peers);
   }
 
-  // Top utility bar
-  const topToolbarRight = [
-    el(doc, "button", {
+  const win = resolvePaperWindow(doc);
+  const motionScope = createMotionScope();
+
+  // Top reading progress hairline (GPU scaleX)
+  const progressBar = el(doc, "div", {
+    className: "reader-progress-bar",
+    dataset: { role: "reading-progress-bar", progress: "0" },
+  });
+  progressBar.style.transform = "scaleX(0)";
+
+  const progressTrack = el(
+    doc,
+    "div",
+    {
+      className: "reader-progress-track",
+      "aria-hidden": "true",
+      dataset: { role: "reading-progress" },
+    },
+    [progressBar]
+  );
+
+  function buildTriageButtons({ compact = false } = {}) {
+    const readBtn = el(doc, "button", {
       type: "button",
-      className: isRead ? "btn btn-active-read" : "btn",
-      "aria-pressed": isRead ? "true" : "false",
+      className: "btn",
       dataset: { action: "toggle-read", paperId: paper.paper_id },
-      textContent: isRead ? "已读" : "标记已读",
       onClick: () => actions.onToggleRead(paper.paper_id),
-    }),
-    el(doc, "button", {
+    });
+    const starBtn = el(doc, "button", {
       type: "button",
-      className: isStarred ? "btn btn-active-star" : "btn",
-      "aria-pressed": isStarred ? "true" : "false",
+      className: "btn",
       dataset: { action: "toggle-star", paperId: paper.paper_id },
-      textContent: isStarred ? "已收藏" : "收藏",
       onClick: () => actions.onToggleStar(paper.paper_id),
-    }),
-    el(doc, "button", {
+    });
+    const basketBtn = el(doc, "button", {
       type: "button",
-      className: inBasket ? "btn btn-active-basket" : "btn",
-      "aria-pressed": inBasket ? "true" : "false",
+      className: "btn",
       dataset: { action: "toggle-basket", paperId: paper.paper_id },
-      textContent: inBasket ? "已在对比篮" : "加入对比篮",
       onClick: () => actions.onToggleBasket(paper.paper_id),
-    }),
-  ];
+    });
+    const group = { readBtn, starBtn, basketBtn, compact };
+    syncPaperTriageButtons(group, initialTriage, { compact });
+    return group;
+  }
+
+  const mainTriage = buildTriageButtons({ compact: false });
+  const stickyTriage = buildTriageButtons({ compact: true });
+  const triageGroups = [mainTriage, stickyTriage];
+
+  function syncTriageButtons(nextReaderState, changeType = "bulk") {
+    const nextTriage = getPaperTriageState(nextReaderState, paper.paper_id);
+
+    for (const group of triageGroups) {
+      syncPaperTriageButtons(group, nextTriage, { compact: group.compact });
+
+      if (changeType === "read") {
+        motionScope.track(animatePop(group.readBtn, { scale: 1.08, win }));
+      } else if (changeType === "star") {
+        motionScope.track(animatePop(group.starBtn, { scale: 1.08, win }));
+      } else if (changeType === "basket") {
+        motionScope.track(animatePop(group.basketBtn, { scale: 1.08, win }));
+      }
+    }
+  }
+
+  registerStateSync?.((nextState, meta = {}) => {
+    const targetId = meta.paperId || paper.paper_id;
+    if (targetId && targetId !== paper.paper_id && meta.changeType !== "bulk") {
+      return true;
+    }
+    syncTriageButtons(nextState, meta.changeType || "bulk");
+    return true;
+  });
+
+  // Top utility bar
+  const topToolbarRight = [mainTriage.readBtn, mainTriage.starBtn, mainTriage.basketBtn];
 
   if (paper.source_issue_url) {
     topToolbarRight.push(
@@ -109,26 +177,126 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
     el(doc, "div", { className: "reader-utility-actions" }, topToolbarRight),
   ]);
 
-  // Sticky left section coordinate & lineage index rail
-  const tocItems = [
-    ["#sec-snapshot", "1. 晨读快照卡"],
-    ["#sec-lineage", "2. 痛点溯源与构思跳板"],
-    ["#sec-innovations", `3. 原子创新点 (${(paper.atomic_innovations || []).length})`],
-    ["#sec-method", "4. 方法主干与核心公式"],
-    ["#sec-evidence", `5. 实验与消融证据 (${(paper.evidence_items || []).length})`],
-    ["#sec-critique", "6. 审稿挑刺与永久批注"],
-  ].map(([href, label]) =>
-    el(doc, "li", { className: "reader-toc-item" }, [
-      el(doc, "a", { className: "reader-toc-link", href, textContent: label }),
-    ])
+  // Sticky contextual header bar (appears once main paper hero scrolls out of viewport)
+  const stickyPaperBar = el(
+    doc,
+    "div",
+    {
+      className: "sticky-paper-bar",
+      "aria-label": "吸顶精读上下文顶栏",
+      "aria-hidden": "true",
+      dataset: { role: "sticky-paper-bar", visible: "false", paperId: paper.paper_id },
+    },
+    [
+      el(doc, "div", { className: "sticky-paper-bar-left" }, [
+        el(doc, "button", {
+          type: "button",
+          className: "btn sticky-back-btn",
+          dataset: { action: "back-to-daily" },
+          textContent: "返回晨读",
+          onClick: () => actions.onBackToDaily(),
+        }),
+        el(
+          doc,
+          "span",
+          {
+            className: "sticky-paper-title",
+            title: paper.title_zh || "",
+            dataset: { role: "sticky-paper-title" },
+          },
+          renderInlineRichText(doc, paper.title_zh || paper.title_en || paper.paper_id)
+        ),
+      ]),
+      el(doc, "div", { className: "sticky-paper-bar-actions" }, [
+        stickyTriage.readBtn,
+        stickyTriage.starBtn,
+        stickyTriage.basketBtn,
+      ]),
+    ]
   );
+
+  const stickyBarAnchor = el(doc, "div", { className: "sticky-paper-bar-anchor" }, [stickyPaperBar]);
+
+  // Sticky right section coordinate & lineage index rail
+  const tocSpecs = [
+    { id: "snapshot", href: "#sec-snapshot", label: "1. 晨读快照卡" },
+    { id: "lineage", href: "#sec-lineage", label: "2. 痛点溯源与构思跳板" },
+    {
+      id: "innovations",
+      href: "#sec-innovations",
+      label: `3. 原子创新点 (${(paper.atomic_innovations || []).length})`,
+    },
+    { id: "method", href: "#sec-method", label: "4. 方法主干与核心公式" },
+    {
+      id: "evidence",
+      href: "#sec-evidence",
+      label: `5. 实验与消融证据 (${(paper.evidence_items || []).length})`,
+    },
+    { id: "critique", href: "#sec-critique", label: "6. 审稿挑刺与永久批注" },
+  ];
+
+  const sectionElementById = new Map();
+  const tocLinkBySectionId = new Map();
+  let activeSectionId = "snapshot";
+
+  function setActiveSection(nextSectionId) {
+    if (!nextSectionId || !tocLinkBySectionId.has(nextSectionId)) return;
+    activeSectionId = nextSectionId;
+    rail.dataset.activeSection = nextSectionId;
+    for (const [secId, linkEl] of tocLinkBySectionId.entries()) {
+      const isActive = secId === nextSectionId;
+      linkEl.classList.toggle("is-active", isActive);
+      if (isActive) {
+        linkEl.setAttribute("aria-current", "location");
+      } else {
+        linkEl.removeAttribute("aria-current");
+      }
+    }
+  }
+
+  const tocItems = tocSpecs.map(({ id, href, label }) => {
+    const isInitialActive = id === activeSectionId;
+    const linkEl = el(
+      doc,
+      "a",
+      {
+        className: isInitialActive ? "reader-toc-link is-active" : "reader-toc-link",
+        href,
+        "aria-current": isInitialActive ? "location" : undefined,
+        dataset: { role: "toc-link", targetSection: id },
+        onClick: (evt) => {
+          evt.preventDefault();
+          setActiveSection(id);
+          const targetSection = sectionElementById.get(id);
+          targetSection?.scrollIntoView?.({
+            behavior: prefersReducedMotion(win) ? "auto" : "smooth",
+            block: "start",
+          });
+        },
+      },
+      [
+        el(doc, "span", { className: "reader-toc-dot", "aria-hidden": "true" }),
+        el(doc, "span", { className: "reader-toc-label", textContent: label }),
+      ]
+    );
+    tocLinkBySectionId.set(id, linkEl);
+    return el(doc, "li", { className: "reader-toc-item" }, [linkEl]);
+  });
 
   const railChildren = [
     el(doc, "p", { className: "reader-rail-heading", textContent: "构思脉络导览" }),
     el(doc, "ol", { className: "reader-toc-list" }, tocItems),
   ];
 
-  const rail = el(doc, "aside", { className: "reader-rail" }, railChildren);
+  const rail = el(
+    doc,
+    "aside",
+    {
+      className: "reader-rail",
+      dataset: { role: "paper-toc-rail", activeSection: activeSectionId },
+    },
+    railChildren
+  );
 
   // Section 1: 晨读快照卡
   const domainBadges = (paper.domains || []).map((domainId) =>
@@ -196,23 +364,26 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
                   rev.previous_version !== rev.current_version
                     ? `(${rev.previous_version} -> ${rev.current_version}) `
                     : "";
-                return el(doc, "li", {
-                  dataset: { role: "version-history-item" },
-                  textContent: `${stamp}${transition}${rev.change_summary || ""}`,
-                });
+                return el(
+                  doc,
+                  "li",
+                  {
+                    dataset: { role: "version-history-item" },
+                  },
+                  [`${stamp}${transition}`, ...renderInlineRichText(doc, rev.change_summary || "")]
+                );
               })
             ),
           ]
         )
       : null;
 
-  const section1 = el(
+  const heroHeader = el(
     doc,
-    "section",
+    "header",
     {
-      id: "sec-snapshot",
-      className: "folio-section folio-hero",
-      dataset: { reportSection: "snapshot" },
+      className: "reader-hero-head",
+      dataset: { role: "paper-hero" },
     },
     [
       el(doc, "div", { className: "paper-sheet-top" }, [
@@ -223,10 +394,23 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
           textContent: `${formatStars(paper.recommendation_stars)} ${paper.recommendation_stars}/5`,
         }),
       ]),
-      el(doc, "h1", { className: "reader-title-zh", textContent: paper.title_zh }),
+      el(doc, "h1", { className: "reader-title-zh" }, renderInlineRichText(doc, paper.title_zh)),
       paper.title_en
-        ? el(doc, "p", { className: "reader-title-en", textContent: paper.title_en })
+        ? el(doc, "p", { className: "reader-title-en" }, renderInlineRichText(doc, paper.title_en))
         : null,
+    ]
+  );
+
+  const section1 = el(
+    doc,
+    "section",
+    {
+      id: "sec-snapshot",
+      className: "folio-section folio-hero",
+      dataset: { reportSection: "snapshot" },
+    },
+    [
+      heroHeader,
       el(doc, "div", { className: "paper-meta-strip" }, metaItems),
       externalResourceLinks.length > 0
         ? el(doc, "div", { className: "reader-resource-row" }, externalResourceLinks)
@@ -234,15 +418,15 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
       el(doc, "div", { className: "triad-ledger" }, [
         el(doc, "p", { className: "triad-row triad-bottleneck" }, [
           el(doc, "span", { className: "triad-tag", textContent: "【真痛点】" }),
-          paper.true_bottleneck || "",
+          ...renderInlineRichText(doc, paper.true_bottleneck || ""),
         ]),
         el(doc, "p", { className: "triad-row triad-breakthrough" }, [
           el(doc, "span", { className: "triad-tag", textContent: "【破局眼】" }),
-          paper.breakthrough_point || "",
+          ...renderInlineRichText(doc, paper.breakthrough_point || ""),
         ]),
         el(doc, "p", { className: "triad-row triad-result" }, [
           el(doc, "span", { className: "triad-tag", textContent: "【硬结果】" }),
-          paper.hard_result || "",
+          ...renderInlineRichText(doc, paper.hard_result || ""),
         ]),
       ]),
       versionHistoryBlock,
@@ -262,17 +446,21 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
               textContent: "同靶子库内反向演进串联：",
             }),
             ...peers.map((peer) =>
-              el(doc, "button", {
-                type: "button",
-                className: "reverse-lineage-btn",
-                dataset: {
-                  role: "reverse-lineage-link",
-                  paperId: peer.paper_id,
-                  targetId: key,
+              el(
+                doc,
+                "button",
+                {
+                  type: "button",
+                  className: "reverse-lineage-btn",
+                  dataset: {
+                    role: "reverse-lineage-link",
+                    paperId: peer.paper_id,
+                    targetId: key,
+                  },
+                  onClick: () => actions.onOpenPaper(peer.paper_id),
                 },
-                textContent: `${peer.title_zh} (${peer.year || peer.ingested_date})`,
-                onClick: () => actions.onOpenPaper(peer.paper_id),
-              })
+                [...renderInlineRichText(doc, peer.title_zh), ` (${peer.year || peer.ingested_date})`]
+              )
             ),
           ])
         : el(doc, "p", {
@@ -299,7 +487,7 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
         ]),
         el(doc, "p", { className: "prior-target-assumption" }, [
           el(doc, "span", { className: "inline-field-lead", textContent: "被挑战的核心旧假设：" }),
-          target.challenged_assumption || "",
+          ...renderInlineRichText(doc, target.challenged_assumption || ""),
         ]),
         peerBlock,
       ]
@@ -312,13 +500,13 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
           paper.user_note
             ? el(doc, "p", { className: "reading-focus-question" }, [
                 el(doc, "strong", { textContent: "投喂阅读关注备注：" }),
-                paper.user_note,
+                ...renderInlineRichText(doc, paper.user_note),
               ])
             : null,
           paper.reading_focus_response
             ? el(doc, "p", { className: "reading-focus-answer" }, [
                 el(doc, "strong", { textContent: "针对性拆解回应：" }),
-                paper.reading_focus_response,
+                ...renderInlineRichText(doc, paper.reading_focus_response),
               ])
             : null,
         ])
@@ -338,7 +526,7 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
         ? el(doc, "div", { className: "prior-target-ledger" }, priorTargetRows)
         : null,
       paper.lineage_narrative
-        ? el(doc, "p", { className: "folio-prose", textContent: paper.lineage_narrative })
+        ? el(doc, "p", { className: "folio-prose" }, renderInlineRichText(doc, paper.lineage_narrative))
         : null,
       readingFocusBox,
     ]
@@ -349,118 +537,6 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
   const neighborsByInnovationId = new Map(
     allLibraryInnovations.map((item) => [item.innovation_id, item.similar_innovations || []])
   );
-
-  function renderPaperCardNeighborsDrawer(neighbors) {
-    if (!Array.isArray(neighbors) || neighbors.length === 0) {
-      return el(
-        doc,
-        "section",
-        {
-          className: "similar-neighbors-drawer",
-          dataset: { role: "similar-innovations-panel" },
-        },
-        [
-          el(doc, "p", {
-            className: "similar-neighbors-empty",
-            textContent: "当前已读库内尚无其他文献的相近原子创新点。",
-          }),
-        ]
-      );
-    }
-
-    const items = neighbors.map((neighbor, idx) => {
-      const nVerdictId = neighbor.substantive_delta_verdict || "";
-      const nVerdictLabel = verdictNameById.get(nVerdictId) || nVerdictId || "未标注判别";
-      const focusHref = `#/innovations?focus=${encodeURIComponent(neighbor.innovation_id)}`;
-      const paperHref = `#/paper/${encodeURIComponent(neighbor.paper_id)}`;
-
-      return el(
-        doc,
-        "li",
-        {
-          className: "similar-neighbor-item",
-          dataset: {
-            role: "similar-neighbor-item",
-            neighborId: neighbor.innovation_id,
-            neighborPaperId: neighbor.paper_id,
-          },
-        },
-        [
-          el(doc, "div", { className: "similar-neighbor-top" }, [
-            el(doc, "div", { className: "similar-neighbor-heading-row" }, [
-              el(doc, "span", {
-                className: "similar-neighbor-rank",
-                textContent: `#${idx + 1}`,
-              }),
-              el(doc, "strong", {
-                className: "similar-neighbor-title",
-                textContent: neighbor.title || neighbor.innovation_id,
-              }),
-              el(doc, "span", {
-                className: verdictSealClass(nVerdictId),
-                textContent: nVerdictLabel,
-              }),
-            ]),
-            el(doc, "div", { className: "similar-neighbor-actions" }, [
-              el(doc, "a", {
-                className: "btn",
-                href: focusHref,
-                dataset: {
-                  action: "focus-neighbor-innovation",
-                  targetInnovationId: neighbor.innovation_id,
-                },
-                textContent: "在创新点检索台聚焦",
-                onClick: (evt) => {
-                  evt.preventDefault();
-                  actions.onFocusInnovation?.(neighbor.innovation_id);
-                },
-              }),
-              el(doc, "a", {
-                className: "ext-link",
-                href: paperHref,
-                dataset: {
-                  action: "open-neighbor-paper",
-                  paperId: neighbor.paper_id,
-                },
-                textContent: "阅读所属构思脉络报告",
-                onClick: (evt) => {
-                  evt.preventDefault();
-                  actions.onOpenPaper?.(neighbor.paper_id);
-                },
-              }),
-            ]),
-          ]),
-          neighbor.paper_title_zh
-            ? el(doc, "p", {
-                className: "similar-neighbor-paper",
-                textContent: `所属文献：${neighbor.paper_title_zh}`,
-              })
-            : null,
-          el(doc, "p", {
-            className: "similar-neighbor-rationale",
-            dataset: { role: "neighbor-rationale" },
-            textContent: `相似关联判据：${neighbor.similarity_rationale || ""}`,
-          }),
-        ]
-      );
-    });
-
-    return el(
-      doc,
-      "section",
-      {
-        className: "similar-neighbors-drawer",
-        dataset: { role: "similar-innovations-panel" },
-      },
-      [
-        el(doc, "h4", {
-          className: "similar-neighbors-heading",
-          textContent: `离线预计算 Top-${neighbors.length} 相近原子创新点`,
-        }),
-        el(doc, "ol", { className: "similar-neighbors-list" }, items),
-      ]
-    );
-  }
 
   const innovationSheets = (paper.atomic_innovations || []).map((inn, index) => {
     const resolvedId = inn.innovation_id || `${paper.paper_id}#inn-${index + 1}`;
@@ -485,31 +561,32 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
       })
     );
 
-    let isNeighborsOpen = false;
-    const drawerMountHost = el(doc, "div", { className: "paper-inn-neighbors-host" });
-    const toggleNeighborsBtn = el(doc, "button", {
-      type: "button",
-      className: "btn",
-      "aria-expanded": "false",
-      dataset: {
-        action: "toggle-paper-inn-neighbors",
+    const { toggleBtn: toggleNeighborsBtn, drawerHost: drawerMountHost } =
+      createNeighborsDrawerControl({
+        doc,
+        win,
+        motionScope,
         innovationId: resolvedId,
-      },
-      textContent: `查看 Top-5 相近原子创新点（${topNeighbors.length}）`,
-      onClick: () => {
-        isNeighborsOpen = !isNeighborsOpen;
-        toggleNeighborsBtn.setAttribute("aria-expanded", isNeighborsOpen ? "true" : "false");
-        toggleNeighborsBtn.className = isNeighborsOpen ? "btn btn-active-basket" : "btn";
-        toggleNeighborsBtn.textContent = isNeighborsOpen
-          ? `收起相近原子创新点（${topNeighbors.length}）`
-          : `查看 Top-5 相近原子创新点（${topNeighbors.length}）`;
-        if (isNeighborsOpen) {
-          drawerMountHost.replaceChildren(renderPaperCardNeighborsDrawer(topNeighbors));
-        } else {
-          drawerMountHost.replaceChildren();
-        }
-      },
-    });
+        neighbors: topNeighbors,
+        verdictNameById,
+        actionName: "toggle-paper-inn-neighbors",
+        hostClassName: "paper-inn-neighbors-host",
+        renderPrimaryAction: (neighbor) =>
+          el(doc, "a", {
+            className: "btn",
+            href: `#/innovations?focus=${encodeURIComponent(neighbor.innovation_id)}`,
+            dataset: {
+              action: "focus-neighbor-innovation",
+              targetInnovationId: neighbor.innovation_id,
+            },
+            textContent: "在创新点检索台聚焦",
+            onClick: (evt) => {
+              evt.preventDefault();
+              actions.onFocusInnovation?.(neighbor.innovation_id);
+            },
+          }),
+        onOpenPaper: (pid) => actions.onOpenPaper?.(pid),
+      });
 
     return el(
       doc,
@@ -524,10 +601,10 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
       },
       [
         el(doc, "header", { className: "innovation-header" }, [
-          el(doc, "h3", {
-            className: "innovation-title",
-            textContent: `3.${index + 1} ${inn.title || ""}`,
-          }),
+          el(doc, "h3", { className: "innovation-title" }, [
+            `3.${index + 1} `,
+            ...renderInlineRichText(doc, inn.title || ""),
+          ]),
           el(doc, "span", {
             className: verdictSealClass(verdictId),
             dataset: { role: "verdict-seal" },
@@ -538,20 +615,20 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
         el(doc, "dl", { className: "innovation-triad-grid" }, [
           el(doc, "div", { className: "innovation-triad-step" }, [
             el(doc, "dt", { textContent: "目标子痛点" }),
-            el(doc, "dd", { textContent: inn.sub_bottleneck || "" }),
+            el(doc, "dd", {}, renderInlineRichText(doc, inn.sub_bottleneck || "")),
           ]),
           el(doc, "div", { className: "innovation-triad-step" }, [
             el(doc, "dt", { textContent: "核心机制改动" }),
-            el(doc, "dd", { textContent: inn.mechanism_change || "" }),
+            el(doc, "dd", {}, renderInlineRichText(doc, inn.mechanism_change || "")),
           ]),
           el(doc, "div", { className: "innovation-triad-step" }, [
             el(doc, "dt", { textContent: "生效前提与副作用" }),
-            el(doc, "dd", { textContent: inn.preconditions_and_side_effects || "" }),
+            el(doc, "dd", {}, renderInlineRichText(doc, inn.preconditions_and_side_effects || "")),
           ]),
         ]),
         el(doc, "p", { className: "innovation-rationale" }, [
           el(doc, "strong", { textContent: "防换壳比对判据：" }),
-          inn.verdict_rationale || "",
+          ...renderInlineRichText(doc, inn.verdict_rationale || ""),
         ]),
         inn.code_anchor
           ? el(doc, "p", { className: "innovation-code-anchor", dataset: { role: "code-anchor" } }, [
@@ -589,7 +666,10 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
         { className: "symbol-item", dataset: { role: "symbol-explanation" } },
         [
           renderMathElement(doc, sym.symbol || "", { displayMode: false }),
-          el(doc, "span", { className: "symbol-meaning", textContent: `：${sym.meaning || ""}` }),
+          el(doc, "span", { className: "symbol-meaning" }, [
+            "：",
+            ...renderInlineRichText(doc, sym.meaning || ""),
+          ]),
         ]
       )
     );
@@ -599,10 +679,14 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
       "div",
       { className: "formula-block", dataset: { role: "core-formula" } },
       [
-        el(doc, "h3", {
-          className: "formula-heading",
-          textContent: formula.name ? `核心公式 ${idx + 1}：${formula.name}` : `核心公式 ${idx + 1}`,
-        }),
+        el(
+          doc,
+          "h3",
+          { className: "formula-heading" },
+          formula.name
+            ? [`核心公式 ${idx + 1}：`, ...renderInlineRichText(doc, formula.name)]
+            : [`核心公式 ${idx + 1}`]
+        ),
         renderMathElement(doc, formula.latex || "", { displayMode: true }),
         el(doc, "ul", { className: "symbol-list" }, symbolItems),
       ]
@@ -627,7 +711,7 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
             { className: "feynman-callout", dataset: { role: "feynman-intuition" } },
             [
               el(doc, "strong", { className: "feynman-lead", textContent: "费曼直觉拆解：" }),
-              backbone.feynman_intuition,
+              ...renderInlineRichText(doc, backbone.feynman_intuition),
             ]
           )
         : null,
@@ -638,7 +722,7 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
   // Section 5: 关键实验与消融证据 (Mandatory original Table/Figure/Page provenance)
   const evidenceRows = (paper.evidence_items || []).map((item) =>
     el(doc, "li", { className: "evidence-row", dataset: { role: "evidence-item" } }, [
-      el(doc, "p", { className: "evidence-claim", textContent: item.claim || "" }),
+      el(doc, "p", { className: "evidence-claim" }, renderInlineRichText(doc, item.claim || "")),
       el(doc, "span", {
         className: "provenance-tag",
         dataset: { role: "evidence-provenance" },
@@ -671,7 +755,7 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
         doc,
         "ul",
         { className: "critique-list" },
-        items.map((line) => el(doc, "li", { textContent: line }))
+        items.map((line) => el(doc, "li", {}, renderInlineRichText(doc, line)))
       ),
     ]);
   };
@@ -691,7 +775,12 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
                     textContent: String(note.created_at).slice(0, 16).replace("T", " "),
                   })
                 : null,
-              el(doc, "p", { className: "permanent-note-body", textContent: note.body || "" }),
+              el(
+                doc,
+                "p",
+                { className: "permanent-note-body" },
+                renderInlineRichText(doc, note.body || "")
+              ),
             ])
           )
         )
@@ -731,14 +820,199 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
     ]
   );
 
-  const folioMain = el(doc, "div", { className: "reader-folio-column" }, [
-    section1,
-    section2,
-    section3,
-    section4,
-    section5,
-    section6,
-  ]);
+  const orderedSections = [section1, section2, section3, section4, section5, section6];
+  for (const sec of orderedSections) {
+    const secId = sec.dataset?.reportSection;
+    if (secId) {
+      sectionElementById.set(secId, sec);
+    }
+  }
+
+  const folioMain = el(
+    doc,
+    "article",
+    {
+      className: "reader-folio-column",
+      dataset: { role: "paper-article", paperId: paper.paper_id },
+    },
+    orderedSections
+  );
+
+  let stickyVisible = false;
+  function setStickyVisible(nextVisible) {
+    const resolved = Boolean(nextVisible);
+    if (resolved === stickyVisible) return;
+    stickyVisible = resolved;
+    stickyPaperBar.dataset.visible = resolved ? "true" : "false";
+    stickyPaperBar.setAttribute("aria-hidden", resolved ? "false" : "true");
+    stickyPaperBar.classList.toggle("is-visible", resolved);
+  }
+
+  const scrollProgressHandle = motionScope.track(bindScrollProgress(progressBar, { win, doc }));
+
+  const IntersectionObserverCtor =
+    (typeof win?.IntersectionObserver === "function" ? win.IntersectionObserver : null) ||
+    (typeof globalThis.IntersectionObserver === "function" ? globalThis.IntersectionObserver : null);
+
+  const observers = [];
+  let heroObservedByIO = false;
+  let sectionsObservedByIO = false;
+
+  if (IntersectionObserverCtor) {
+    try {
+      const heroObserver = new IntersectionObserverCtor(
+        (entries) => {
+          for (const entry of entries || []) {
+            if (entry?.target !== heroHeader) continue;
+            if (entry.isIntersecting) {
+              setStickyVisible(false);
+            } else {
+              const top = entry.boundingClientRect?.top;
+              if (typeof top === "number" && top > 0) {
+                setStickyVisible(false);
+              } else {
+                setStickyVisible(true);
+              }
+            }
+          }
+        },
+        { threshold: 0 }
+      );
+      heroObserver.observe(heroHeader);
+      observers.push(heroObserver);
+      heroObservedByIO = true;
+    } catch {
+      heroObservedByIO = false;
+    }
+
+    try {
+      const visibleSections = new Map();
+      let seenSeq = 0;
+
+      const sectionObserver = new IntersectionObserverCtor(
+        (entries) => {
+          for (const entry of entries || []) {
+            const secId = entry?.target?.dataset?.reportSection;
+            if (!secId) continue;
+            if (entry.isIntersecting) {
+              seenSeq += 1;
+              const hasRect = typeof entry.boundingClientRect?.top === "number";
+              visibleSections.set(secId, {
+                secId,
+                ratio: typeof entry.intersectionRatio === "number" ? entry.intersectionRatio : 1,
+                top: hasRect ? entry.boundingClientRect.top : 0,
+                hasRect,
+                seq: seenSeq,
+              });
+            } else {
+              visibleSections.delete(secId);
+            }
+          }
+
+          if (visibleSections.size === 0) return;
+
+          const ranked = Array.from(visibleSections.values()).sort((a, b) => {
+            if (Math.abs(b.ratio - a.ratio) > 0.05) {
+              return b.ratio - a.ratio;
+            }
+            if (a.hasRect && b.hasRect && a.top !== b.top) {
+              return Math.abs(a.top - 80) - Math.abs(b.top - 80);
+            }
+            return b.seq - a.seq;
+          });
+          if (ranked[0]) {
+            setActiveSection(ranked[0].secId);
+          }
+        },
+        {
+          rootMargin: "-15% 0px -60% 0px",
+          threshold: [0, 0.15, 0.4, 0.75],
+        }
+      );
+
+      for (const sec of orderedSections) {
+        sectionObserver.observe(sec);
+      }
+      observers.push(sectionObserver);
+      sectionsObservedByIO = true;
+    } catch {
+      sectionsObservedByIO = false;
+    }
+  }
+
+  function evaluateStickyFromScroll() {
+    if (heroObservedByIO) return;
+    if (typeof heroHeader.getBoundingClientRect === "function") {
+      const rect = heroHeader.getBoundingClientRect();
+      if (rect && (rect.height > 0 || rect.bottom !== 0 || rect.top !== 0)) {
+        setStickyVisible(rect.bottom <= 12);
+        return;
+      }
+    }
+    const scrollTop =
+      (typeof win?.scrollY === "number" ? win.scrollY : null) ??
+      (typeof doc?.documentElement?.scrollTop === "number" ? doc.documentElement.scrollTop : 0);
+    setStickyVisible(scrollTop > 140);
+  }
+
+  function evaluateActiveSectionFromScroll() {
+    if (sectionsObservedByIO) return;
+    let hasGeometry = false;
+    let candidateId = null;
+
+    for (const sec of orderedSections) {
+      if (typeof sec.getBoundingClientRect !== "function") continue;
+      const rect = sec.getBoundingClientRect();
+      if (!rect) continue;
+      if (rect.height > 0 || rect.top !== 0 || rect.bottom !== 0) {
+        hasGeometry = true;
+      }
+      if (rect.top <= 140) {
+        candidateId = sec.dataset?.reportSection || candidateId;
+      }
+    }
+
+    if (hasGeometry && candidateId) {
+      setActiveSection(candidateId);
+    }
+  }
+
+  const onScrollFallback = () => {
+    evaluateStickyFromScroll();
+    evaluateActiveSectionFromScroll();
+  };
+
+  const needsScrollFallback = !heroObservedByIO || !sectionsObservedByIO;
+  const scrollTarget =
+    needsScrollFallback
+      ? win && typeof win.addEventListener === "function"
+        ? win
+        : typeof doc?.addEventListener === "function"
+          ? doc
+          : null
+      : null;
+
+  if (scrollTarget) {
+    scrollTarget.addEventListener("scroll", onScrollFallback, { passive: true });
+    scrollTarget.addEventListener("resize", onScrollFallback, { passive: true });
+  }
+
+  registerCleanup?.(() => {
+    for (const observer of observers) {
+      try {
+        observer.disconnect();
+      } catch {
+        // Ignore observer disconnect errors during teardown
+      }
+    }
+    observers.length = 0;
+    if (scrollTarget && typeof scrollTarget.removeEventListener === "function") {
+      scrollTarget.removeEventListener("scroll", onScrollFallback);
+      scrollTarget.removeEventListener("resize", onScrollFallback);
+    }
+    scrollProgressHandle.cancel();
+    motionScope.cancelAll();
+  });
 
   return el(
     doc,
@@ -747,6 +1021,11 @@ export function renderPaperReportView({ doc, payload, paperId, readerState, acti
       className: "paper-reader-root",
       dataset: { role: "paper-report-view", paperId: paper.paper_id },
     },
-    [utilityBar, el(doc, "div", { className: "paper-reader-layout" }, [rail, folioMain])]
+    [
+      progressTrack,
+      utilityBar,
+      stickyBarAnchor,
+      el(doc, "div", { className: "paper-reader-layout" }, [rail, folioMain]),
+    ]
   );
 }

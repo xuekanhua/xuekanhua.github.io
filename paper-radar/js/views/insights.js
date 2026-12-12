@@ -1,5 +1,6 @@
 import { el } from "../dom.js";
-import { renderMathElement } from "../renderers.js";
+import { animateElement, animateExit, animateStagger, createMotionScope } from "../motion.js";
+import { renderInlineRichText, renderMathElement } from "../renderers.js";
 import {
   HIGH_DELTA_VERDICTS,
   normalizeAllInnovations,
@@ -358,7 +359,23 @@ export function renderInsightsView({
   onUpdateInsightsState,
   readerState,
   actions,
+  registerCleanup = null,
 }) {
+  const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+  const motionScope = createMotionScope();
+  let activeDrilldownMotionHandle = null;
+
+  function cancelDrilldownMotion() {
+    if (activeDrilldownMotionHandle) {
+      motionScope.cancel(activeDrilldownMotionHandle);
+      activeDrilldownMotionHandle = null;
+    }
+  }
+
+  registerCleanup?.(() => {
+    cancelDrilldownMotion();
+    motionScope.cancelAll();
+  });
   const domains = payload.domains || [];
   const bottlenecks = payload.bottlenecks || [];
   const mechanisms = payload.mechanisms || [];
@@ -409,6 +426,130 @@ export function renderInsightsView({
     className: "insights-workbench-root",
     dataset: { role: "insights-view" },
   });
+
+  const drilldownInner = el(doc, "div", { className: "drawer-collapse-inner" });
+  const drilldownHost = el(
+    doc,
+    "div",
+    {
+      className: "insights-drilldown-host",
+      dataset: { role: "insights-drilldown-host", open: "false" },
+    },
+    [drilldownInner]
+  );
+  let isAtlasMounted = false;
+
+  function syncAtlasSelectionHighlights() {
+    const sel = state.drillSelection;
+    for (const cellBtn of Array.from(rootNode.querySelectorAll('[data-role="matrix-cell"]'))) {
+      const selected =
+        sel?.type === "cell" &&
+        sel.bottleneckId === cellBtn.dataset.bottleneckId &&
+        sel.mechanismId === cellBtn.dataset.mechanismId;
+      cellBtn.classList.toggle("is-selected", selected);
+      cellBtn.setAttribute("aria-pressed", selected ? "true" : "false");
+    }
+
+    for (const item of Array.from(rootNode.querySelectorAll('[data-role="top-target-item"]'))) {
+      const selected = sel?.type === "target" && sel.targetId === item.dataset.targetId;
+      item.classList.toggle("is-selected", selected);
+      const trigger = item.querySelector('[data-action="drill-target"]');
+      if (trigger) {
+        trigger.setAttribute("aria-pressed", selected ? "true" : "false");
+      }
+    }
+
+    for (const item of Array.from(rootNode.querySelectorAll('[data-role="rising-bottleneck-item"]'))) {
+      const selected = sel?.type === "bottleneck" && sel.bottleneckId === item.dataset.bottleneckId;
+      item.classList.toggle("is-selected", selected);
+      const trigger = item.querySelector('[data-action="drill-rising-bottleneck"]');
+      if (trigger) {
+        trigger.setAttribute("aria-pressed", selected ? "true" : "false");
+      }
+    }
+  }
+
+  function renderDrilldownIntoHost(analytics, { animate = false } = {}) {
+    cancelDrilldownMotion();
+    const panel = renderDrilldownPanel(analytics);
+    if (!panel) {
+      drilldownHost.dataset.open = "false";
+      drilldownHost.classList.remove("is-open");
+      const existingPanel = drilldownInner.querySelector?.('[data-role="insights-drilldown-panel"]');
+      if (animate && existingPanel) {
+        activeDrilldownMotionHandle = motionScope.track(
+          animateExit(
+            existingPanel,
+            {
+              opacity: [1, 0],
+              transform: ["translateY(0px)", "translateY(-6px)"],
+            },
+            {
+              duration: 170,
+              win,
+              onComplete() {
+                if (drilldownHost.dataset.open === "false") {
+                  drilldownInner.replaceChildren();
+                }
+              },
+            }
+          )
+        );
+      } else {
+        drilldownInner.replaceChildren();
+      }
+      return;
+    }
+
+    drilldownHost.dataset.open = "true";
+    drilldownHost.classList.add("is-open");
+    drilldownInner.replaceChildren(panel);
+
+    if (animate) {
+      const panelHandle = animateElement(
+        panel,
+        {
+          opacity: [0, 1],
+          transform: ["translateY(8px)", "translateY(0px)"],
+        },
+        { duration: 220, win }
+      );
+      const cards = Array.from(panel.querySelectorAll('[data-role="drilldown-innovation-card"]'));
+      const cardsHandle =
+        cards.length > 0
+          ? animateStagger(
+              cards,
+              {
+                opacity: [0, 1],
+                transform: ["translateY(6px)", "translateY(0px)"],
+              },
+              { stepMs: 24, maxStaggerItems: 6, duration: 190, win }
+            )
+          : null;
+
+      activeDrilldownMotionHandle = motionScope.track({
+        finished: Promise.all([panelHandle.finished, cardsHandle?.finished].filter(Boolean)).then(
+          () => {}
+        ),
+        cancel() {
+          panelHandle.cancel();
+          cardsHandle?.cancel?.();
+        },
+      });
+    }
+  }
+
+  function updateDrillSelectionInPlace(nextDrillSelection) {
+    state = { ...state, drillSelection: nextDrillSelection };
+    onUpdateInsightsState?.(state);
+    if (!isAtlasMounted || state.activeTab !== "atlas") {
+      renderContent();
+      return;
+    }
+    syncAtlasSelectionHighlights();
+    const { analytics } = resolveActiveAnalytics();
+    renderDrilldownIntoHost(analytics, { animate: true });
+  }
 
   function commitState(patch) {
     state = { ...state, ...patch };
@@ -592,12 +733,10 @@ export function renderInsightsView({
                 densityZone: cell.density_zone,
               },
               onClick: () =>
-                commitState({
-                  drillSelection: {
-                    type: "cell",
-                    bottleneckId: row.id,
-                    mechanismId: col.id,
-                  },
+                updateDrillSelectionInPlace({
+                  type: "cell",
+                  bottleneckId: row.id,
+                  mechanismId: col.id,
                 }),
             },
             [
@@ -701,11 +840,9 @@ export function renderInsightsView({
                       targetId: target.target_id,
                     },
                     onClick: () =>
-                      commitState({
-                        drillSelection: {
-                          type: "target",
-                          targetId: target.target_id,
-                        },
+                      updateDrillSelectionInPlace({
+                        type: "target",
+                        targetId: target.target_id,
                       }),
                   },
                   [
@@ -740,10 +877,10 @@ export function renderInsightsView({
                       }),
                     ]),
                     target.challenged_assumptions?.[0]
-                      ? el(doc, "p", {
-                          className: "trend-rank-excerpt",
-                          textContent: `核心被挑战假设：${target.challenged_assumptions[0]}`,
-                        })
+                      ? el(doc, "p", { className: "trend-rank-excerpt" }, [
+                          "核心被挑战假设：",
+                          ...renderInlineRichText(doc, target.challenged_assumptions[0]),
+                        ])
                       : null,
                   ]
                 ),
@@ -791,11 +928,9 @@ export function renderInsightsView({
                       bottleneckId: item.bottleneck_id,
                     },
                     onClick: () =>
-                      commitState({
-                        drillSelection: {
-                          type: "bottleneck",
-                          bottleneckId: item.bottleneck_id,
-                        },
+                      updateDrillSelectionInPlace({
+                        type: "bottleneck",
+                        bottleneckId: item.bottleneck_id,
                       }),
                   },
                   [
@@ -987,7 +1122,7 @@ export function renderInsightsView({
         className: "btn",
         dataset: { action: "clear-drilldown" },
         textContent: "收起下钻",
-        onClick: () => commitState({ drillSelection: null }),
+        onClick: () => updateDrillSelectionInPlace(null),
       })
     );
 
@@ -1012,19 +1147,23 @@ export function renderInsightsView({
         .map((pid) => paperById.get(pid))
         .filter(Boolean)
         .map((paper) =>
-          el(doc, "a", {
-            className: "drilldown-paper-pill",
-            href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
-            dataset: {
-              action: "open-drilldown-paper-summary",
-              paperId: paper.paper_id,
+          el(
+            doc,
+            "a",
+            {
+              className: "drilldown-paper-pill",
+              href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
+              dataset: {
+                action: "open-drilldown-paper-summary",
+                paperId: paper.paper_id,
+              },
+              onClick: (evt) => {
+                evt.preventDefault();
+                actions.onOpenPaper?.(paper.paper_id);
+              },
             },
-            textContent: `${paper.title_zh}（${paper.publication_status || paper.year}）`,
-            onClick: (evt) => {
-              evt.preventDefault();
-              actions.onOpenPaper?.(paper.paper_id);
-            },
-          })
+            [...renderInlineRichText(doc, paper.title_zh), `（${paper.publication_status || paper.year}）`]
+          )
         );
 
       bodyChildren.push(
@@ -1057,25 +1196,31 @@ export function renderInsightsView({
           [
             el(doc, "header", { className: "workbench-innovation-header" }, [
               el(doc, "div", { className: "workbench-innovation-title-group" }, [
-                el(doc, "h3", {
-                  className: "workbench-innovation-title",
-                  textContent: inn.title,
-                }),
+                el(
+                  doc,
+                  "h3",
+                  { className: "workbench-innovation-title" },
+                  renderInlineRichText(doc, inn.title)
+                ),
                 el(doc, "p", { className: "workbench-parent-paper-row" }, [
                   el(doc, "span", { className: "parent-paper-prefix", textContent: "所属论文：" }),
-                  el(doc, "a", {
-                    className: "parent-paper-link",
-                    href: `#/paper/${encodeURIComponent(inn.paper_id)}`,
-                    dataset: {
-                      action: "open-drilldown-paper",
-                      paperId: inn.paper_id,
+                  el(
+                    doc,
+                    "a",
+                    {
+                      className: "parent-paper-link",
+                      href: `#/paper/${encodeURIComponent(inn.paper_id)}`,
+                      dataset: {
+                        action: "open-drilldown-paper",
+                        paperId: inn.paper_id,
+                      },
+                      onClick: (evt) => {
+                        evt.preventDefault();
+                        actions.onOpenPaper?.(inn.paper_id);
+                      },
                     },
-                    textContent: inn.paper_title_zh || parentPaper?.title_zh || inn.paper_id,
-                    onClick: (evt) => {
-                      evt.preventDefault();
-                      actions.onOpenPaper?.(inn.paper_id);
-                    },
-                  }),
+                    renderInlineRichText(doc, inn.paper_title_zh || parentPaper?.title_zh || inn.paper_id)
+                  ),
                 ]),
               ]),
               el(doc, "span", {
@@ -1106,20 +1251,20 @@ export function renderInsightsView({
             el(doc, "dl", { className: "innovation-triad-grid" }, [
               el(doc, "div", { className: "innovation-triad-step" }, [
                 el(doc, "dt", { textContent: "目标子痛点" }),
-                el(doc, "dd", { textContent: inn.sub_bottleneck || "" }),
+                el(doc, "dd", {}, renderInlineRichText(doc, inn.sub_bottleneck || "")),
               ]),
               el(doc, "div", { className: "innovation-triad-step" }, [
                 el(doc, "dt", { textContent: "核心机制改动" }),
-                el(doc, "dd", { textContent: inn.mechanism_change || "" }),
+                el(doc, "dd", {}, renderInlineRichText(doc, inn.mechanism_change || "")),
               ]),
               el(doc, "div", { className: "innovation-triad-step" }, [
                 el(doc, "dt", { textContent: "生效前提与副作用" }),
-                el(doc, "dd", { textContent: inn.preconditions_and_side_effects || "" }),
+                el(doc, "dd", {}, renderInlineRichText(doc, inn.preconditions_and_side_effects || "")),
               ]),
             ]),
             el(doc, "p", { className: "innovation-rationale" }, [
               el(doc, "strong", { textContent: "实质增量判据：" }),
-              inn.verdict_rationale || "",
+              ...renderInlineRichText(doc, inn.verdict_rationale || ""),
             ]),
           ]
         );
@@ -1133,7 +1278,7 @@ export function renderInsightsView({
       "section",
       {
         className: "insights-drilldown-ledger",
-        dataset: { role: "insights-drilldown-panel" },
+        dataset: { role: "insights-drilldown-panel", open: "true" },
       },
       [
         el(doc, "header", { className: "insights-drilldown-header" }, [
@@ -1142,12 +1287,16 @@ export function renderInsightsView({
               className: "insights-section-heading",
               textContent: ctx.heading,
             }),
-            el(doc, "p", {
-              className: "insights-section-lead",
-              textContent:
-                ctx.subtitle ||
-                `共命中 ${ctx.matchedInnovations.length} 条原子创新点，涉及 ${ctx.paperIds.length} 篇已读文献。`,
-            }),
+            el(
+              doc,
+              "p",
+              { className: "insights-section-lead" },
+              ctx.subtitle
+                ? renderInlineRichText(doc, ctx.subtitle)
+                : [
+                    `共命中 ${ctx.matchedInnovations.length} 条原子创新点，涉及 ${ctx.paperIds.length} 篇已读文献。`,
+                  ]
+            ),
           ]),
           el(doc, "div", { className: "insights-drilldown-actions" }, headerActions),
         ]),
@@ -1271,16 +1420,20 @@ export function renderInsightsView({
         dataset: { col: "paper" },
       },
       [
-        el(doc, "a", {
-          className: "synthesis-paper-title-link",
-          href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
-          dataset: { action: "open-synthesis-paper", paperId: paper.paper_id },
-          textContent: paper.title_zh || paper.title_en || paper.paper_id,
-          onClick: (evt) => {
-            evt.preventDefault();
-            actions.onOpenPaper?.(paper.paper_id);
+        el(
+          doc,
+          "a",
+          {
+            className: "synthesis-paper-title-link",
+            href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
+            dataset: { action: "open-synthesis-paper", paperId: paper.paper_id },
+            onClick: (evt) => {
+              evt.preventDefault();
+              actions.onOpenPaper?.(paper.paper_id);
+            },
           },
-        }),
+          renderInlineRichText(doc, paper.title_zh || paper.title_en || paper.paper_id)
+        ),
         metaTokens.length > 0
           ? el(doc, "div", { className: "synthesis-meta-row" }, metaTokens)
           : null,
@@ -1322,18 +1475,22 @@ export function renderInsightsView({
                   : null,
               ]),
               target.challenged_assumption
-                ? el(doc, "p", {
-                    className: "synthesis-subcopy",
-                    textContent: target.challenged_assumption,
-                  })
+                ? el(
+                    doc,
+                    "p",
+                    { className: "synthesis-subcopy" },
+                    renderInlineRichText(doc, target.challenged_assumption)
+                  )
                 : null,
             ]);
           })
         : [
-            el(doc, "p", {
-              className: "synthesis-subcopy",
-              textContent: paper.true_bottleneck || "未单列前驱靶子",
-            }),
+            el(
+              doc,
+              "p",
+              { className: "synthesis-subcopy" },
+              renderInlineRichText(doc, paper.true_bottleneck || "未单列前驱靶子")
+            ),
           ];
 
     const targetsCol = el(
@@ -1348,15 +1505,19 @@ export function renderInsightsView({
       paperInnovations.length > 0
         ? paperInnovations.map((inn) =>
             el(doc, "div", { className: "synthesis-mechanism-entry" }, [
-              el(doc, "strong", {
-                className: "synthesis-entry-title",
-                textContent: inn.title || "",
-              }),
+              el(
+                doc,
+                "strong",
+                { className: "synthesis-entry-title" },
+                renderInlineRichText(doc, inn.title || "")
+              ),
               inn.mechanism_change
-                ? el(doc, "p", {
-                    className: "synthesis-subcopy",
-                    textContent: inn.mechanism_change,
-                  })
+                ? el(
+                    doc,
+                    "p",
+                    { className: "synthesis-subcopy" },
+                    renderInlineRichText(doc, inn.mechanism_change)
+                  )
                 : null,
               (inn.mechanism_tags || []).length > 0
                 ? el(
@@ -1374,10 +1535,12 @@ export function renderInsightsView({
             ])
           )
         : [
-            el(doc, "p", {
-              className: "synthesis-subcopy",
-              textContent: paper.breakthrough_point || "未提取原子创新点机制",
-            }),
+            el(
+              doc,
+              "p",
+              { className: "synthesis-subcopy" },
+              renderInlineRichText(doc, paper.breakthrough_point || "未提取原子创新点机制")
+            ),
           ];
 
     const mechanismsCol = el(
@@ -1397,10 +1560,12 @@ export function renderInsightsView({
               { className: "synthesis-formula-entry", dataset: { role: "synthesis-formula" } },
               [
                 formula.name
-                  ? el(doc, "span", {
-                      className: "synthesis-formula-label",
-                      textContent: formula.name,
-                    })
+                  ? el(
+                      doc,
+                      "span",
+                      { className: "synthesis-formula-label" },
+                      renderInlineRichText(doc, formula.name)
+                    )
                   : null,
                 renderMathElement(doc, formula.latex || "", { displayMode: true }),
               ]
@@ -1425,7 +1590,12 @@ export function renderInsightsView({
       evidenceItems.length > 0
         ? evidenceItems.map((ev) =>
             el(doc, "div", { className: "synthesis-evidence-entry" }, [
-              el(doc, "p", { className: "synthesis-subcopy", textContent: ev.claim || "" }),
+              el(
+                doc,
+                "p",
+                { className: "synthesis-subcopy" },
+                renderInlineRichText(doc, ev.claim || "")
+              ),
               ev.provenance
                 ? el(doc, "span", {
                     className: "provenance-tag",
@@ -1436,10 +1606,12 @@ export function renderInsightsView({
             ])
           )
         : [
-            el(doc, "p", {
-              className: "synthesis-subcopy",
-              textContent: paper.hard_result || "未标注主实验收益",
-            }),
+            el(
+              doc,
+              "p",
+              { className: "synthesis-subcopy" },
+              renderInlineRichText(doc, paper.hard_result || "未标注主实验收益")
+            ),
           ];
 
     const evidenceCol = el(
@@ -1478,7 +1650,7 @@ export function renderInsightsView({
                 className: "synthesis-limitation-tag",
                 textContent: `${item.tag}：`,
               }),
-              item.text,
+              ...renderInlineRichText(doc, item.text),
             ])
           )
         : [
@@ -1508,17 +1680,21 @@ export function renderInsightsView({
                   textContent: vLabel,
                 }),
                 inn.title
-                  ? el(doc, "span", {
-                      className: "synthesis-verdict-inn-title",
-                      textContent: inn.title,
-                    })
+                  ? el(
+                      doc,
+                      "span",
+                      { className: "synthesis-verdict-inn-title" },
+                      renderInlineRichText(doc, inn.title)
+                    )
                   : null,
               ]),
               inn.verdict_rationale
-                ? el(doc, "p", {
-                    className: "synthesis-subcopy",
-                    textContent: inn.verdict_rationale,
-                  })
+                ? el(
+                    doc,
+                    "p",
+                    { className: "synthesis-subcopy" },
+                    renderInlineRichText(doc, inn.verdict_rationale)
+                  )
                 : null,
             ]);
           })
@@ -1600,21 +1776,25 @@ export function renderInsightsView({
               },
               candidatePapers.map((paper) => {
                 const isPicked = selectedSet.has(paper.paper_id);
-                return el(doc, "button", {
-                  type: "button",
-                  className: isPicked ? "synthesis-paper-pill is-selected" : "synthesis-paper-pill",
-                  "aria-pressed": isPicked ? "true" : "false",
-                  dataset: {
-                    action: "toggle-synthesis-paper",
-                    paperId: paper.paper_id,
+                return el(
+                  doc,
+                  "button",
+                  {
+                    type: "button",
+                    className: isPicked ? "synthesis-paper-pill is-selected" : "synthesis-paper-pill",
+                    "aria-pressed": isPicked ? "true" : "false",
+                    dataset: {
+                      action: "toggle-synthesis-paper",
+                      paperId: paper.paper_id,
+                    },
+                    onClick: () =>
+                      commitState({
+                        selectedPaperIds: toggleToken(activeSelectedIds, paper.paper_id),
+                        synthesisInitialized: true,
+                      }),
                   },
-                  textContent: paper.title_zh || paper.title_en || paper.paper_id,
-                  onClick: () =>
-                    commitState({
-                      selectedPaperIds: toggleToken(activeSelectedIds, paper.paper_id),
-                      synthesisInitialized: true,
-                    }),
-                });
+                  renderInlineRichText(doc, paper.title_zh || paper.title_en || paper.paper_id)
+                );
               })
             )
           : null,
@@ -1740,6 +1920,8 @@ export function renderInsightsView({
   function renderContent() {
     const { scopedPapers, analytics } = resolveActiveAnalytics();
     if (state.activeTab === "synthesis") {
+      isAtlasMounted = false;
+      cancelDrilldownMotion();
       rootNode.replaceChildren(
         ...[
           renderInsightsModeBar(scopedPapers),
@@ -1750,13 +1932,14 @@ export function renderInsightsView({
       return;
     }
 
-    // replaceChildren stringifies null, so drop absent panels (e.g. no drill-down selection yet)
+    renderDrilldownIntoHost(analytics, { animate: false });
+    isAtlasMounted = true;
     rootNode.replaceChildren(
       ...[
         renderInsightsModeBar(scopedPapers),
         renderDomainFilterBar(),
         renderCooccurrenceMatrix(analytics.cooccurrence_matrix),
-        renderDrilldownPanel(analytics),
+        drilldownHost,
         renderTrendBoards(analytics.top_attacked_targets, analytics.rising_bottlenecks),
       ].filter(Boolean)
     );

@@ -64,7 +64,23 @@ const GREEK_AND_SYMBOLS = {
   "\\;": " ",
   "\\quad": "  ",
   "\\qquad": "    ",
+  "\\rightarrow": "→",
+  "\\leftarrow": "←",
+  "\\leftrightarrow": "↔",
+  "\\Rightarrow": "⇒",
+  "\\to": "→",
+  "\\pm": "±",
+  "\\cdots": "…",
+  "\\ldots": "…",
+  "\\dots": "…",
+  "\\%": "%",
+  "\\$": "$",
+  "\\_": "_",
 };
+
+const SORTED_GREEK_AND_SYMBOLS = Object.entries(GREEK_AND_SYMBOLS).sort(
+  (a, b) => b[0].length - a[0].length
+);
 
 function humanizeLatexText(latex) {
   let out = String(latex || "").trim();
@@ -84,7 +100,7 @@ function humanizeLatexText(latex) {
   out = out.replace(/\\exp\b/g, "exp");
   out = out.replace(/\\frac\{([^{}]*)\}\{([^{}]*)\}/g, "($1) / ($2)");
 
-  for (const [cmd, glyph] of Object.entries(GREEK_AND_SYMBOLS)) {
+  for (const [cmd, glyph] of SORTED_GREEK_AND_SYMBOLS) {
     out = out.split(cmd).join(glyph);
   }
   return out.replace(/\s+/g, " ").trim();
@@ -176,13 +192,12 @@ export function renderMathElement(doc, latex, { displayMode = true } = {}) {
   const source = String(latex || "").trim();
   const wrapper = el(doc, displayMode ? "div" : "span", {
     className: displayMode ? "math-display" : "math-inline",
-    dataset: { latex: source },
+    dataset: { latex: source, mathMode: displayMode ? "display" : "inline" },
   });
 
   if (
     typeof globalThis.katex?.render === "function" &&
-    typeof HTMLElement !== "undefined" &&
-    wrapper instanceof HTMLElement
+    (typeof HTMLElement === "undefined" || wrapper instanceof HTMLElement)
   ) {
     try {
       globalThis.katex.render(source, wrapper, {
@@ -206,6 +221,176 @@ export function renderMathElement(doc, latex, { displayMode = true } = {}) {
   );
   wrapper.appendChild(mathEl);
   return wrapper;
+}
+
+const CJK_OR_FULLWIDTH_RE = /[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]/;
+const CURRENCY_PROSE_BODY_RE =
+  /^\d+(?:,\d{3})*(?:\.\d+)?(?:\s+[A-Za-z]{2,}|[,;!?](?:\s+[A-Za-z]{2,}|$)|[([{]\s*$)/;
+
+function stripLatexTextGroups(latex) {
+  let out = latex;
+  let prev = "";
+  while (out !== prev) {
+    prev = out;
+    out = out.replace(/\\(?:text|mathrm|operatorname|mathbf|mathit)\{[^{}]*\}/g, "");
+  }
+  return out;
+}
+
+function isValidInlineMathBody(body) {
+  if (!body || /[\r\n`]/.test(body)) return false;
+  const bare = stripLatexTextGroups(body);
+  if (CJK_OR_FULLWIDTH_RE.test(bare)) return false;
+  if (CURRENCY_PROSE_BODY_RE.test(bare)) return false;
+  return true;
+}
+
+export function parseInlineRichText(text) {
+  if (text === null || text === undefined) return [];
+  const raw = String(text);
+  if (!raw) return [];
+
+  const tokens = [];
+  let textBuf = "";
+  const flushText = () => {
+    if (textBuf) {
+      tokens.push({ type: "text", value: textBuf });
+      textBuf = "";
+    }
+  };
+
+  let idx = 0;
+  while (idx < raw.length) {
+    const ch = raw[idx];
+
+    // 1. Inline code spans (`code` or ``code``) take precedence over $...$ and \$
+    if (ch === "`") {
+      let tickCount = 1;
+      while (raw[idx + tickCount] === "`") {
+        tickCount += 1;
+      }
+
+      if (tickCount === 1 || tickCount === 2) {
+        let closeIdx = -1;
+        let cursor = idx + tickCount;
+        while (cursor < raw.length && raw[cursor] !== "\n" && raw[cursor] !== "\r") {
+          if (raw[cursor] === "`") {
+            let runLen = 1;
+            while (raw[cursor + runLen] === "`") {
+              runLen += 1;
+            }
+            if (runLen === tickCount) {
+              closeIdx = cursor;
+              break;
+            }
+            cursor += runLen;
+            continue;
+          }
+          cursor += 1;
+        }
+
+        if (closeIdx > idx + tickCount) {
+          let codeBody = raw.slice(idx + tickCount, closeIdx);
+          if (tickCount === 2 && codeBody.startsWith(" ") && codeBody.endsWith(" ") && codeBody.trim()) {
+            codeBody = codeBody.slice(1, -1);
+          }
+          if (codeBody.length > 0) {
+            flushText();
+            tokens.push({ type: "code", value: codeBody });
+            idx = closeIdx + tickCount;
+            continue;
+          }
+        }
+      }
+
+      textBuf += raw.slice(idx, idx + tickCount);
+      idx += tickCount;
+      continue;
+    }
+
+    // 2. Escaped dollar sign \$ renders as literal $
+    if (ch === "\\" && raw[idx + 1] === "$") {
+      textBuf += "$";
+      idx += 2;
+      continue;
+    }
+
+    // 3. Inline LaTeX math $...$ with strict currency and boundary guards
+    if (ch === "$") {
+      if (raw[idx + 1] === "$") {
+        let dollarRun = 2;
+        while (raw[idx + dollarRun] === "$") {
+          dollarRun += 1;
+        }
+        textBuf += raw.slice(idx, idx + dollarRun);
+        idx += dollarRun;
+        continue;
+      }
+
+      if (idx + 1 < raw.length && !/\s/.test(raw[idx + 1])) {
+        let closeIdx = -1;
+        let cursor = idx + 1;
+        while (cursor < raw.length && raw[cursor] !== "\n" && raw[cursor] !== "\r") {
+          if (raw[cursor] === "\\" && cursor + 1 < raw.length) {
+            cursor += 2;
+            continue;
+          }
+          if (raw[cursor] === "$") {
+            closeIdx = cursor;
+            break;
+          }
+          cursor += 1;
+        }
+
+        if (
+          closeIdx > idx + 1 &&
+          !/\s/.test(raw[closeIdx - 1]) &&
+          raw[closeIdx + 1] !== "$" &&
+          !/[0-9]/.test(raw[closeIdx + 1] || "")
+        ) {
+          const mathBody = raw.slice(idx + 1, closeIdx);
+          if (isValidInlineMathBody(mathBody)) {
+            flushText();
+            tokens.push({ type: "math", value: mathBody });
+            idx = closeIdx + 1;
+            continue;
+          }
+        }
+      }
+
+      textBuf += "$";
+      idx += 1;
+      continue;
+    }
+
+    textBuf += ch;
+    idx += 1;
+  }
+
+  flushText();
+  return tokens;
+}
+
+export function renderInlineRichText(doc, text) {
+  const tokens = parseInlineRichText(text);
+  const nodes = [];
+  for (const token of tokens) {
+    if (token.type === "text") {
+      nodes.push(doc.createTextNode(token.value));
+    } else if (token.type === "code") {
+      nodes.push(el(doc, "code", { className: "inline-code", textContent: token.value }));
+    } else if (token.type === "math") {
+      nodes.push(renderMathElement(doc, token.value, { displayMode: false }));
+    }
+  }
+  return nodes;
+}
+
+export function appendInlineRichText(doc, container, text) {
+  for (const node of renderInlineRichText(doc, text)) {
+    container.appendChild(node);
+  }
+  return container;
 }
 
 function parseNodeToken(rawToken, nodesMap) {
@@ -438,32 +623,181 @@ export function renderMermaidDiagram(doc, definition) {
     [defs, ...edgeNodes, ...boxNodes]
   );
 
+  applyLegibleMermaidSvgSizing(svg, { width, height });
   container.appendChild(svg);
-
-  if (
-    typeof globalThis.mermaid?.render === "function" &&
-    typeof HTMLElement !== "undefined" &&
-    container instanceof HTMLElement
-  ) {
-    if (typeof globalThis.mermaid.initialize === "function") {
-      const isDark = doc?.documentElement?.getAttribute("data-theme") === "dark";
-      globalThis.mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "strict",
-        theme: isDark ? "dark" : "neutral",
-      });
-    }
-    const renderId = `pr-mermaid-${Math.random().toString(36).slice(2, 9)}`;
-    Promise.resolve(globalThis.mermaid.render(renderId, rawSource))
-      .then((res) => {
-        if (res?.svg && container.isConnected) {
-          container.innerHTML = res.svg;
-        }
-      })
-      .catch(() => {
-        // Keep built-in schematic SVG intact when offline or unsupported syntax
-      });
-  }
+  upgradeMermaidContainer(doc, container, rawSource);
 
   return container;
+}
+
+function getMermaidThemeConfig(isDark) {
+  if (isDark) {
+    return {
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: "base",
+      themeVariables: {
+        darkMode: true,
+        background: "#2b2a27",
+        fontFamily:
+          '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Segoe UI", sans-serif',
+        fontSize: "14px",
+        primaryColor: "#353430",
+        primaryBorderColor: "#c98669",
+        primaryTextColor: "#f2f0e8",
+        secondaryColor: "#302f2b",
+        secondaryBorderColor: "#6d6a62",
+        secondaryTextColor: "#f2f0e8",
+        tertiaryColor: "#292825",
+        tertiaryBorderColor: "#54514a",
+        tertiaryTextColor: "#e6e2d8",
+        mainBkg: "#353430",
+        nodeBkg: "#353430",
+        nodeBorder: "#c98669",
+        nodeTextColor: "#f2f0e8",
+        textColor: "#f2f0e8",
+        lineColor: "#a5a196",
+        arrowheadColor: "#a5a196",
+        edgeLabelBackground: "#2b2a27",
+        clusterBkg: "#262522",
+        clusterBorder: "#54514a",
+      },
+      flowchart: {
+        useMaxWidth: false,
+        htmlLabels: true,
+        curve: "basis",
+      },
+    };
+  }
+
+  return {
+    startOnLoad: false,
+    securityLevel: "strict",
+    theme: "base",
+    themeVariables: {
+      darkMode: false,
+      background: "#ffffff",
+      fontFamily:
+        '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Segoe UI", sans-serif',
+      fontSize: "14px",
+      primaryColor: "#f3f1ea",
+      primaryBorderColor: "#c96442",
+      primaryTextColor: "#1f1e1d",
+      secondaryColor: "#faf9f5",
+      secondaryBorderColor: "#d3cfc4",
+      secondaryTextColor: "#1f1e1d",
+      tertiaryColor: "#f6e8e1",
+      tertiaryBorderColor: "#c96442",
+      tertiaryTextColor: "#1f1e1d",
+      mainBkg: "#f3f1ea",
+      nodeBkg: "#f3f1ea",
+      nodeBorder: "#c96442",
+      nodeTextColor: "#1f1e1d",
+      textColor: "#1f1e1d",
+      lineColor: "#74726a",
+      arrowheadColor: "#74726a",
+      edgeLabelBackground: "#ffffff",
+      clusterBkg: "#faf9f5",
+      clusterBorder: "#d3cfc4",
+    },
+    flowchart: {
+      useMaxWidth: false,
+      htmlLabels: true,
+      curve: "basis",
+    },
+  };
+}
+
+function parseSvgViewBoxSize(svgEl, fallback = null) {
+  const vb = svgEl?.getAttribute?.("viewBox");
+  if (vb) {
+    const parts = vb
+      .trim()
+      .split(/[\s,]+/)
+      .map((val) => Number.parseFloat(val));
+    if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3])) {
+      if (parts[2] > 0 && parts[3] > 0) {
+        return { width: parts[2], height: parts[3] };
+      }
+    }
+  }
+  if (fallback && fallback.width > 0 && fallback.height > 0) {
+    return fallback;
+  }
+  return null;
+}
+
+function applyLegibleMermaidSvgSizing(svgEl, fallback = null) {
+  if (!svgEl || !svgEl.style) return;
+  const dims = parseSvgViewBoxSize(svgEl, fallback);
+  if (!dims) return;
+
+  const naturalWidth = Math.ceil(dims.width);
+  const naturalHeight = Math.ceil(dims.height);
+  const aspectRatio = naturalWidth / Math.max(1, naturalHeight);
+
+  // Keep wide horizontal flowcharts at a comfortable scale so labels stay legible inside the scrollable frame
+  if (aspectRatio >= 2.2 && naturalWidth > 680) {
+    const minLegibleScale = naturalHeight < 180 ? 0.86 : 0.76;
+    const minWidthPx = Math.round(Math.min(naturalWidth, Math.max(680, naturalWidth * minLegibleScale)));
+    svgEl.style.width = "100%";
+    svgEl.style.minWidth = `${minWidthPx}px`;
+    svgEl.style.maxWidth = `${naturalWidth}px`;
+    svgEl.style.height = "auto";
+    return;
+  }
+
+  svgEl.style.width = "100%";
+  svgEl.style.maxWidth = `${naturalWidth}px`;
+  svgEl.style.height = "auto";
+}
+
+function upgradeMermaidContainer(doc, container, rawSource) {
+  if (
+    !container ||
+    !rawSource ||
+    typeof globalThis.mermaid?.render !== "function" ||
+    typeof HTMLElement === "undefined" ||
+    !(container instanceof HTMLElement)
+  ) {
+    return;
+  }
+
+  const isDark = doc?.documentElement?.getAttribute("data-theme") === "dark";
+  if (typeof globalThis.mermaid.initialize === "function") {
+    globalThis.mermaid.initialize(getMermaidThemeConfig(isDark));
+  }
+
+  const renderToken = String(Number(container.dataset?.mermaidRenderSeq || "0") + 1);
+  if (container.dataset) {
+    container.dataset.mermaidRenderSeq = renderToken;
+    container.dataset.mermaidTheme = isDark ? "dark" : "light";
+  }
+
+  const renderId = `pr-mermaid-${Math.random().toString(36).slice(2, 9)}`;
+  Promise.resolve(globalThis.mermaid.render(renderId, rawSource))
+    .then((res) => {
+      if (!res?.svg || !container.isConnected) return;
+      if (container.dataset?.mermaidRenderSeq !== renderToken) return;
+      container.innerHTML = res.svg;
+      const renderedSvg = container.querySelector("svg");
+      if (renderedSvg) {
+        renderedSvg.classList?.add?.("mermaid-svg");
+        applyLegibleMermaidSvgSizing(renderedSvg);
+      }
+    })
+    .catch(() => {
+      // Keep built-in schematic SVG intact when offline or unsupported syntax
+    });
+}
+
+export function refreshMermaidDiagrams(doc, scope = doc) {
+  if (!scope || typeof scope.querySelectorAll !== "function") return;
+  const frames = Array.from(scope.querySelectorAll('[data-role="mermaid-diagram"]'));
+  for (const frame of frames) {
+    const rawSource = String(frame.dataset?.mermaid || "").trim();
+    if (rawSource) {
+      upgradeMermaidContainer(doc, frame, rawSource);
+    }
+  }
 }
