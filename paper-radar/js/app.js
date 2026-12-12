@@ -132,7 +132,7 @@ export async function mountWorkbench({
     return jsonText;
   }
 
-  function renderMasthead() {
+  function renderControls() {
     const currentState = stateStore.getState();
     const controls = [];
 
@@ -210,24 +210,34 @@ export async function mountWorkbench({
       );
     }
 
+    return el(doc, "div", { className: "masthead-controls" }, controls);
+  }
+
+  function renderMasthead() {
     return el(doc, "header", { className: "masthead" }, [
-      el(doc, "div", { className: "masthead-brand" }, [
-        el(doc, "h1", { className: "masthead-title" }, [
-          el(doc, "a", {
-            href: "#/daily",
-            className: "masthead-home-link",
-            dataset: { action: "go-home" },
-            textContent: "PaperRadar",
-            onClick: (evt) => {
-              evt.preventDefault();
-              navigateTo("#/daily");
-            },
-          }),
+      el(doc, "h1", { className: "masthead-title" }, [
+        el(doc, "a", {
+          href: "#/daily",
+          className: "masthead-home-link",
+          dataset: { action: "go-home" },
+          onClick: (evt) => {
+            evt.preventDefault();
+            navigateTo("#/daily");
+          },
+        }, [
+          el(doc, "span", { className: "brand-mark", "aria-hidden": "true", textContent: "✻" }),
+          "PaperRadar",
         ]),
-        el(doc, "p", { className: "masthead-subtitle", textContent: "私密学术晨读与创新脉络工作台" }),
       ]),
-      el(doc, "div", { className: "masthead-controls" }, controls),
+      el(doc, "p", { className: "masthead-subtitle", textContent: "私密学术晨读与创新脉络工作台" }),
     ]);
+  }
+
+  function routeKind() {
+    if (route.startsWith("#/insights")) return "insights";
+    if (route.startsWith("#/innovations")) return "innovations";
+    if (route.startsWith("#/paper/")) return "paper";
+    return "daily";
   }
 
   function renderPrimaryNav() {
@@ -389,13 +399,18 @@ export async function mountWorkbench({
   }
 
   function navigateTo(nextHash) {
+    const previousPath = route.split("?")[0];
     route = nextHash || "#/daily";
+    const pathChanged = route.split("?")[0] !== previousPath;
     hydrateInnovationFiltersFromRoute(route);
     hydrateInsightsStateFromRoute(route);
     if (typeof window !== "undefined" && window.location && window.location.hash !== route) {
       window.location.hash = route;
     }
     render();
+    if (pathChanged && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      window.scrollTo(0, 0);
+    }
   }
 
   function renderActiveRoute() {
@@ -490,11 +505,19 @@ export async function mountWorkbench({
     if (destroyed) return;
     syncDocumentTheme();
 
-    const shell = el(doc, "div", { className: "workbench-shell" }, [
-      renderMasthead(),
-      renderPrimaryNav(),
-      decryptedPayload ? renderActiveRoute() : renderUnlockScreen(),
-    ]);
+    const shell = decryptedPayload
+      ? el(doc, "div", { className: "workbench-shell" }, [
+          el(doc, "aside", { className: "app-sidebar" }, [
+            renderMasthead(),
+            renderPrimaryNav(),
+            renderControls(),
+          ]),
+          el(doc, "div", { className: `app-main app-main-${routeKind()}` }, [renderActiveRoute()]),
+        ])
+      : el(doc, "div", { className: "workbench-shell is-locked" }, [
+          el(doc, "div", { className: "locked-topbar" }, [renderMasthead(), renderControls()]),
+          renderUnlockScreen(),
+        ]);
 
     root.replaceChildren(shell);
   }

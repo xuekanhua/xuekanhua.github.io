@@ -19,6 +19,38 @@ function groupPapersByDate(papers) {
   return Array.from(groups.entries());
 }
 
+function greetingFor(date) {
+  const hour = date.getHours();
+  if (hour < 5) return "夜深了";
+  if (hour < 11) return "早上好";
+  if (hour < 13) return "中午好";
+  if (hour < 18) return "下午好";
+  return "晚上好";
+}
+
+function renderGreeting(doc, papers, readSet) {
+  const latestDate = papers.reduce(
+    (max, p) => (String(p.ingested_date || "") > max ? String(p.ingested_date || "") : max),
+    ""
+  );
+  const latestCount = papers.filter((p) => p.ingested_date === latestDate).length;
+  const unreadCount = papers.filter((p) => !readSet.has(p.paper_id)).length;
+  const lead =
+    papers.length === 0
+      ? "文献库还是空的。在 PaperRadar 仓库提交一个 [Read] Issue，就会出现在这里。"
+      : unreadCount === 0
+        ? `最新一期 ${latestDate} 收录 ${latestCount} 篇，全部读完了。`
+        : `最新一期 ${latestDate} 收录 ${latestCount} 篇，还有 ${unreadCount} 篇未读。`;
+
+  return el(doc, "header", { className: "daily-greeting" }, [
+    el(doc, "h2", { className: "daily-greeting-title" }, [
+      el(doc, "span", { className: "brand-mark", "aria-hidden": "true", textContent: "✻" }),
+      `${greetingFor(new Date())}，今天读哪篇？`,
+    ]),
+    el(doc, "p", { className: "daily-greeting-lead", textContent: lead }),
+  ]);
+}
+
 export function renderDailyFeedView({ doc, payload, readerState, actions }) {
   const domains = payload.domains || [];
   const domainNameById = new Map(domains.map((d) => [d.id, d.name]));
@@ -267,5 +299,9 @@ export function renderDailyFeedView({ doc, payload, readerState, actions }) {
     }
   }
 
-  return el(doc, "main", { className: "daily-view-root" }, [filterTray, stream]);
+  return el(doc, "main", { className: "daily-view-root" }, [
+    renderGreeting(doc, allPapers, readSet),
+    filterTray,
+    stream,
+  ]);
 }

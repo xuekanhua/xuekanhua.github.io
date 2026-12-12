@@ -1741,19 +1741,24 @@ export function renderInsightsView({
     const { scopedPapers, analytics } = resolveActiveAnalytics();
     if (state.activeTab === "synthesis") {
       rootNode.replaceChildren(
-        renderInsightsModeBar(scopedPapers),
-        renderDomainFilterBar(),
-        renderSynthesisWorkspace(scopedPapers)
+        ...[
+          renderInsightsModeBar(scopedPapers),
+          renderDomainFilterBar(),
+          renderSynthesisWorkspace(scopedPapers),
+        ].filter(Boolean)
       );
       return;
     }
 
+    // replaceChildren stringifies null, so drop absent panels (e.g. no drill-down selection yet)
     rootNode.replaceChildren(
-      renderInsightsModeBar(scopedPapers),
-      renderDomainFilterBar(),
-      renderCooccurrenceMatrix(analytics.cooccurrence_matrix),
-      renderDrilldownPanel(analytics),
-      renderTrendBoards(analytics.top_attacked_targets, analytics.rising_bottlenecks)
+      ...[
+        renderInsightsModeBar(scopedPapers),
+        renderDomainFilterBar(),
+        renderCooccurrenceMatrix(analytics.cooccurrence_matrix),
+        renderDrilldownPanel(analytics),
+        renderTrendBoards(analytics.top_attacked_targets, analytics.rising_bottlenecks),
+      ].filter(Boolean)
     );
   }
 
