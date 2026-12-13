@@ -1,5 +1,15 @@
 import { el } from "../dom.js";
-import { animateStagger, createMotionScope } from "../motion.js";
+import { animatePageTransition, animateStagger, createMotionScope } from "../motion.js";
+import {
+  computePagination,
+  computeSteppedPage,
+  DECK_PAGE_SIZES,
+  DEFAULT_DECK_PAGE_SIZE,
+  normalizePageSize,
+  remapPageForSizeChange,
+  scrollContainerToTop,
+  syncPaginationBars,
+} from "../pagination.js";
 import { renderInlineRichText } from "../renderers.js";
 import {
   DEFAULT_PUBLICATION_TIERS,
@@ -8,6 +18,7 @@ import {
   buildPublicationTierNameMap,
   classifyPublicationTier,
   compactSearchText,
+  createDebouncedTask,
   formatConciseAffiliation,
   formatStars,
   getHighestPaperVerdict,
@@ -44,6 +55,21 @@ const QUICK_FLAG_OPTIONS = [
   { flag: "highValue", stateKey: "highValueOnly", label: "高价值 4-5★" },
 ];
 
+const PAGE_RESET_STATE_KEYS = [
+  "query",
+  "domains",
+  "archetypes",
+  "tiers",
+  "verdicts",
+  "bottlenecks",
+  "mechanisms",
+  "unreadOnly",
+  "starredOnly",
+  "openSourceOnly",
+  "highValueOnly",
+  "sortBy",
+];
+
 export function createEmptyDeckState() {
   return {
     query: "",
@@ -59,6 +85,7 @@ export function createEmptyDeckState() {
     highValueOnly: false,
     sortBy: "newest",
     advancedOpen: false,
+    page: 1,
   };
 }
 
@@ -590,6 +617,9 @@ export function renderPaperDeckView({
   registerCleanup = null,
   registerStateSync = null,
   registerMount = null,
+  registerPaginationHandler = null,
+  onPageChanged = null,
+  searchDebounceMs = 150,
 }) {
   const domains = Array.isArray(payload?.domains) ? payload.domains : [];
   const archetypes = Array.isArray(payload?.paper_archetypes) ? payload.paper_archetypes : [];
@@ -645,6 +675,8 @@ export function renderPaperDeckView({
     new Set((state.tiers || []).map((id) => String(id || "").trim()).filter(Boolean))
   );
   state.sortBy = normalizeSortMode(state.sortBy);
+  const parsedInitialPage = Number.parseInt(String(state.page ?? 1), 10);
+  state.page = Number.isFinite(parsedInitialPage) && parsedInitialPage >= 1 ? parsedInitialPage : 1;
   let currentReaderState = readerState || {};
 
   const allPapers = Array.isArray(payload?.papers) ? payload.papers : [];
@@ -652,6 +684,19 @@ export function renderPaperDeckView({
   const metaByPaperId = new Map();
   const searchCorpusById = new Map();
   const cardEntryByPaperId = new Map();
+  const mountedPaperIds = new Set();
+
+  function getHostWindow() {
+    return doc?.defaultView || (typeof window !== "undefined" ? window : null);
+  }
+
+  function getCurrentPageSize() {
+    return normalizePageSize(
+      currentReaderState.deckPageSize,
+      DECK_PAGE_SIZES,
+      DEFAULT_DECK_PAGE_SIZE
+    );
+  }
 
   const onCardFilter = {
     toggleDomain(domainId) {
@@ -691,13 +736,61 @@ export function renderPaperDeckView({
     };
     metaByPaperId.set(paper.paper_id, meta);
     searchCorpusById.set(paper.paper_id, buildPaperSearchCorpus(paper, meta, lookups));
-    const entry = buildDeckCardEntry({ doc, paper, meta, lookups, actions, onCardFilter });
-    syncCardTriageState(entry, currentReaderState);
-    cardEntryByPaperId.set(paper.paper_id, entry);
   }
 
+  function getOrBuildDeckCardEntry(paper) {
+    let entry = cardEntryByPaperId.get(paper.paper_id);
+    if (!entry) {
+      const meta = metaByPaperId.get(paper.paper_id);
+      entry = buildDeckCardEntry({ doc, paper, meta, lookups, actions, onCardFilter });
+      cardEntryByPaperId.set(paper.paper_id, entry);
+    }
+    syncCardTriageState(entry, currentReaderState);
+    syncCardFilterStates(entry, state);
+    return entry;
+  }
+
+  const searchDebouncer = createDebouncedTask((nextQuery) => {
+    if (nextQuery !== state.query) {
+      commitState({ query: nextQuery }, { syncSearchInput: false });
+    }
+  }, searchDebounceMs);
+
+  function flushPendingDeckQuery() {
+    let queryChanged = false;
+    searchDebouncer.flush((flushedQuery) => {
+      if (flushedQuery !== state.query) {
+        queryChanged = true;
+        commitState({ query: flushedQuery }, { syncSearchInput: false });
+      }
+    });
+    return queryChanged;
+  }
+
+  function flushSearchInputNow() {
+    if (searchDebouncer.isPending()) {
+      flushPendingDeckQuery();
+      return;
+    }
+    const nextQ = String(searchInput.value ?? "");
+    if (nextQ !== state.query) {
+      commitState({ query: nextQ }, { syncSearchInput: false });
+    }
+  }
+
+  let pageTransitionHandle = null;
+  let pageStaggerHandle = null;
   const motionScope = createMotionScope();
   registerCleanup?.(() => {
+    searchDebouncer.cancel();
+    if (pageTransitionHandle) {
+      motionScope.cancel(pageTransitionHandle);
+      pageTransitionHandle = null;
+    }
+    if (pageStaggerHandle) {
+      motionScope.cancel(pageStaggerHandle);
+      pageStaggerHandle = null;
+    }
     motionScope.cancelAll();
   });
 
@@ -715,6 +808,9 @@ export function renderPaperDeckView({
     dataset: { action: "synthesize-deck-filtered" },
     textContent: `当前筛选横向对比（${allPapers.length} 篇）`,
     onClick: () => {
+      if (searchDebouncer.isPending()) {
+        flushSearchInputNow();
+      }
       if (currentMatchedPaperIds.length === 0) return;
       actions.onOpenSynthesis?.(currentMatchedPaperIds);
     },
@@ -749,7 +845,15 @@ export function renderPaperDeckView({
     value: state.query,
     dataset: { role: "deck-search-input" },
     onInput: (evt) => {
-      commitState({ query: evt.target.value }, { syncSearchInput: false });
+      searchDebouncer.schedule(String(evt.target.value ?? ""));
+    },
+    onChange: () => {
+      flushSearchInputNow();
+    },
+    onKeyDown: (evt) => {
+      if (evt.key === "Enter") {
+        flushSearchInputNow();
+      }
     },
   });
   searchInput.value = state.query;
@@ -881,9 +985,19 @@ export function renderPaperDeckView({
     ]
   );
 
+  const topPaginationHost = el(doc, "div", {
+    className: "deck-pagination-host deck-pagination-top",
+    dataset: { role: "deck-pagination-top" },
+  });
+
   const resultsHost = el(doc, "div", {
     className: "deck-results-host",
     dataset: { role: "deck-results-host" },
+  });
+
+  const bottomPaginationHost = el(doc, "div", {
+    className: "deck-pagination-host deck-pagination-bottom",
+    dataset: { role: "deck-pagination-bottom" },
   });
 
   const gridEl = el(doc, "section", {
@@ -1149,8 +1263,69 @@ export function renderPaperDeckView({
 
   let initialCardEls = [];
   let lastRenderedGridSignature = null;
+  let lastPaginationSignature = null;
+  let currentPagination = computePagination([], {
+    page: state.page,
+    pageSize: getCurrentPageSize(),
+  });
 
-  function syncView() {
+  function goToPage(nextPage, { direction = 0, scroll = true } = {}) {
+    if (flushPendingDeckQuery()) {
+      return true;
+    }
+    const totalPages = currentPagination?.totalPages || 1;
+    const clamped = Math.max(
+      1,
+      Math.min(totalPages, Number.parseInt(String(nextPage ?? 1), 10) || 1)
+    );
+    if (clamped === state.page) return false;
+    const resolvedDirection = direction !== 0 ? direction : clamped > state.page ? 1 : -1;
+    state = { ...state, page: clamped };
+    onUpdateDeckState?.(state);
+    onPageChanged?.();
+    syncView({ animateDirection: resolvedDirection, scrollToTop: scroll });
+    return true;
+  }
+
+  function handlePageSizeChange(nextSize) {
+    flushPendingDeckQuery();
+    const normalizedNext = normalizePageSize(nextSize, DECK_PAGE_SIZES, DEFAULT_DECK_PAGE_SIZE);
+    const oldSize = getCurrentPageSize();
+    if (normalizedNext === oldSize) return;
+    const remapped = remapPageForSizeChange({
+      currentPage: state.page,
+      oldPageSize: oldSize,
+      newPageSize: normalizedNext,
+      totalItems: currentPagination.totalItems,
+    });
+    state = { ...state, page: remapped };
+    onUpdateDeckState?.(state);
+    onPageChanged?.();
+    if (typeof actions.onSetDeckPageSize === "function") {
+      actions.onSetDeckPageSize(normalizedNext);
+    } else {
+      currentReaderState = { ...currentReaderState, deckPageSize: normalizedNext };
+      syncView({ animateDirection: 0, scrollToTop: true });
+    }
+  }
+
+  function syncDeckPaginationBars(pagination) {
+    syncPaginationBars({
+      doc,
+      topHost: topPaginationHost,
+      bottomHost: bottomPaginationHost,
+      pagination,
+      scope: "deck",
+      unitLabel: "篇",
+      pageSizeOptions: DECK_PAGE_SIZES,
+      topAriaLabel: "文献速览墙顶部分页",
+      bottomAriaLabel: "文献速览墙底部分页",
+      onPageChange: (nextPage, { direction }) => goToPage(nextPage, { direction, scroll: true }),
+      onPageSizeChange: handlePageSizeChange,
+    });
+  }
+
+  function syncView({ animateDirection = null, scrollToTop = false } = {}) {
     const {
       matchedPapers,
       domainCounts,
@@ -1222,33 +1397,50 @@ export function renderPaperDeckView({
     bottleneckFacetControl?.sync(state.bottlenecks, bottleneckCounts);
     mechanismFacetControl?.sync(state.mechanisms, mechanismCounts);
 
-    for (const entry of cardEntryByPaperId.values()) {
-      syncCardFilterStates(entry, state);
-    }
-
     if (filtered && sorted.length > 0) {
       toolbarResetBtn.removeAttribute("hidden");
     } else {
       toolbarResetBtn.setAttribute("hidden", "");
     }
 
-    const visibleIdSet = new Set(sorted.map((paper) => paper.paper_id));
-    for (const [pid, entry] of cardEntryByPaperId.entries()) {
-      if (!visibleIdSet.has(pid) && entry.cardEl.classList.contains("is-kbd-focused")) {
-        entry.cardEl.classList.remove("is-kbd-focused");
-        entry.cardEl.removeAttribute("data-kbd-focused");
+    const pageSize = getCurrentPageSize();
+    const pagination = computePagination(sorted, {
+      page: state.page,
+      pageSize,
+    });
+    if (pagination.currentPage !== state.page) {
+      state = { ...state, page: pagination.currentPage };
+      onUpdateDeckState?.(state);
+      onPageChanged?.();
+    }
+    currentPagination = pagination;
+
+    const nextMountedIds = new Set(pagination.pageItems.map((paper) => paper.paper_id));
+    for (const prevPid of mountedPaperIds) {
+      if (!nextMountedIds.has(prevPid)) {
+        const prevEntry = cardEntryByPaperId.get(prevPid);
+        if (prevEntry?.cardEl.classList.contains("is-kbd-focused")) {
+          prevEntry.cardEl.classList.remove("is-kbd-focused");
+          prevEntry.cardEl.removeAttribute("data-kbd-focused");
+        }
       }
     }
+    mountedPaperIds.clear();
+    for (const pid of nextMountedIds) {
+      mountedPaperIds.add(pid);
+    }
 
-    if (sorted.length > 0) {
-      const cardEls = sorted
-        .map((paper) => cardEntryByPaperId.get(paper.paper_id)?.cardEl)
-        .filter(Boolean);
-      initialCardEls = cardEls;
-      const gridSignature = sorted.map((paper) => paper.paper_id).join("|");
+    let gridChanged = false;
+    let pageCardEls = [];
+
+    if (pagination.pageItems.length > 0) {
+      pageCardEls = pagination.pageItems.map((paper) => getOrBuildDeckCardEntry(paper).cardEl);
+      initialCardEls = pageCardEls;
+      const gridSignature = pagination.pageItems.map((paper) => paper.paper_id).join("|");
       if (gridSignature !== lastRenderedGridSignature) {
         lastRenderedGridSignature = gridSignature;
-        gridEl.replaceChildren(...cardEls);
+        gridChanged = true;
+        gridEl.replaceChildren(...pageCardEls);
       }
       if (gridEl.parentNode !== resultsHost) {
         resultsHost.replaceChildren(gridEl);
@@ -1311,7 +1503,55 @@ export function renderPaperDeckView({
         )
       );
     }
+
+    const paginationSignature = `${pagination.currentPage}:${pagination.totalPages}:${pagination.totalItems}:${pagination.pageSize}`;
+    if (paginationSignature !== lastPaginationSignature) {
+      lastPaginationSignature = paginationSignature;
+      syncDeckPaginationBars(pagination);
+    }
+
+    if (scrollToTop) {
+      scrollContainerToTop(topPaginationHost, { win: getHostWindow() });
+    }
+    if (animateDirection !== null && gridChanged && pageCardEls.length > 0) {
+      const win = getHostWindow();
+      if (pageTransitionHandle) {
+        motionScope.cancel(pageTransitionHandle);
+      }
+      if (pageStaggerHandle) {
+        motionScope.cancel(pageStaggerHandle);
+      }
+      pageTransitionHandle = motionScope.track(
+        animatePageTransition(gridEl, {
+          direction: animateDirection,
+          win,
+        })
+      );
+      pageStaggerHandle = motionScope.track(
+        animateStagger(
+          pageCardEls.slice(0, 8),
+          {
+            opacity: [0, 1],
+            transform: ["translateY(6px)", "translateY(0px)"],
+          },
+          {
+            duration: 200,
+            stepMs: 24,
+            maxStaggerItems: 8,
+            win,
+          }
+        )
+      );
+    }
   }
+
+  registerPaginationHandler?.({
+    stepPage(delta) {
+      const next = computeSteppedPage(currentPagination, delta);
+      if (!next) return false;
+      return goToPage(next.page, { direction: next.direction, scroll: true });
+    },
+  });
 
   function resetAllFilters() {
     commitState(
@@ -1333,8 +1573,28 @@ export function renderPaperDeckView({
   }
 
   function commitState(patch, { syncSearchInput = false } = {}) {
-    state = { ...state, ...patch };
+    const effectivePatch = { ...patch };
+    if ("query" in effectivePatch) {
+      searchDebouncer.cancel();
+    } else if (searchDebouncer.isPending()) {
+      searchDebouncer.flush((flushedQuery) => {
+        if (flushedQuery !== state.query) {
+          effectivePatch.query = flushedQuery;
+        }
+      });
+    }
+    const prevPage = state.page;
+    const shouldResetPage =
+      !("page" in effectivePatch) && PAGE_RESET_STATE_KEYS.some((key) => key in effectivePatch);
+    state = {
+      ...state,
+      ...effectivePatch,
+      ...(shouldResetPage ? { page: 1 } : {}),
+    };
     onUpdateDeckState?.(state);
+    if (shouldResetPage && prevPage !== state.page) {
+      onPageChanged?.();
+    }
     if (syncSearchInput && searchInput.value !== state.query) {
       searchInput.value = state.query;
     }
@@ -1345,15 +1605,25 @@ export function renderPaperDeckView({
 
   registerStateSync?.((nextState, { changeType = "bulk", paperId = "" } = {}) => {
     currentReaderState = nextState || {};
-    const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+    const win = getHostWindow();
+
+    if (changeType === "pageSize") {
+      syncView({ animateDirection: 0, scrollToTop: true });
+      return true;
+    }
 
     if (paperId && cardEntryByPaperId.has(paperId)) {
       const entry = cardEntryByPaperId.get(paperId);
       syncCardTriageState(entry, currentReaderState);
-      triggerCardTriagePop(entry, changeType, { motionScope, win });
+      if (mountedPaperIds.has(paperId)) {
+        triggerCardTriagePop(entry, changeType, { motionScope, win });
+      }
     } else {
-      for (const entry of cardEntryByPaperId.values()) {
-        syncCardTriageState(entry, currentReaderState);
+      for (const pid of mountedPaperIds) {
+        const entry = cardEntryByPaperId.get(pid);
+        if (entry) {
+          syncCardTriageState(entry, currentReaderState);
+        }
       }
     }
 
@@ -1363,7 +1633,7 @@ export function renderPaperDeckView({
 
   registerMount?.(() => {
     if (initialCardEls.length > 0) {
-      const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+      const win = getHostWindow();
       motionScope.track(
         animateStagger(
           initialCardEls.slice(0, 12),
@@ -1373,7 +1643,8 @@ export function renderPaperDeckView({
           },
           {
             duration: 240,
-            staggerMs: 28,
+            stepMs: 24,
+            maxStaggerItems: 12,
             win,
           }
         )
@@ -1388,6 +1659,6 @@ export function renderPaperDeckView({
       className: "deck-view",
       dataset: { role: "deck-view" },
     },
-    [header, filterBar, resultsHost]
+    [header, filterBar, topPaginationHost, resultsHost, bottomPaginationHost]
   );
 }

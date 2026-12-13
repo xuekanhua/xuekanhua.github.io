@@ -38,12 +38,13 @@ const SHORTCUT_GROUPS = [
       { keys: ["R"], description: "原地切换当前论文已读状态" },
       { keys: ["S"], description: "原地切换当前论文收藏状态" },
       { keys: ["C"], description: "原地加入或移出对比篮" },
-      { keys: ["Esc"], description: "返回来源视图（晨读刊流或文献速览墙）" },
+      { keys: ["Esc"], description: "返回来源视图（晨读刊流 / 速览墙 / 创新点 / 洞察）" },
     ],
   },
   {
     title: "全局导航",
     items: [
+      { keys: ["←", "→"], description: "在分页列表与对比表中切换上一页 / 下一页" },
       { keys: ["["], description: "折叠或展开左侧栏专注模式" },
       { keys: ["/"], description: "速览墙聚焦本页搜索，其余页面跳转创新点检索" },
       { keys: ["?"], description: "呼出或关闭快捷键参考浮层" },
@@ -433,6 +434,18 @@ export function createKeyboardShortcutController({
     const lowerKey = rawKey.toLowerCase();
     const kind = getRouteKind?.() || "daily";
 
+    if (rawKey === "ArrowLeft" || rawKey === "ArrowRight") {
+      if (evt.shiftKey) return;
+      if (kind === "daily" || kind === "deck" || kind === "innovations" || kind === "insights") {
+        const delta = rawKey === "ArrowRight" ? 1 : -1;
+        if (typeof actions?.onStepPage === "function" && actions.onStepPage(delta) === true) {
+          evt.preventDefault?.();
+          clearListFocus();
+        }
+      }
+      return;
+    }
+
     if (kind === "daily" || kind === "deck") {
       if (lowerKey === "j") {
         evt.preventDefault?.();
@@ -508,6 +521,7 @@ export function createKeyboardShortcutController({
     toggleHelpModal,
     isHelpModalOpen,
     onRouteChange,
+    clearListFocus,
     syncListFocus: resolveActiveListCard,
     destroy: detach,
   };

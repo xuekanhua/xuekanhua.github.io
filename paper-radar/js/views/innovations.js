@@ -1,8 +1,26 @@
 import { el } from "../dom.js";
-import { animateElement, animateStagger, createMotionScope } from "../motion.js";
+import {
+  animateElement,
+  animatePageTransition,
+  animateStagger,
+  createMotionScope,
+  prefersReducedMotion,
+} from "../motion.js";
+import {
+  computePagination,
+  computeSteppedPage,
+  DEFAULT_LIST_PAGE_SIZE,
+  findPageForItemId,
+  LIST_PAGE_SIZES,
+  normalizePageSize,
+  remapPageForSizeChange,
+  scrollContainerToTop,
+  syncPaginationBars,
+} from "../pagination.js";
 import { renderInlineRichText } from "../renderers.js";
 import {
   compactSearchText,
+  createDebouncedTask,
   createNeighborsDrawerControl,
   HIGH_DELTA_VERDICTS,
   matchesAxisSelection,
@@ -22,6 +40,7 @@ export function createEmptyInnovationFilters() {
     mechanisms: [],
     verdicts: [],
     query: "",
+    page: 1,
     expandedIds: [],
     focusedComparison: null,
     preJumpFilterSnapshot: null,
@@ -59,8 +78,9 @@ export function parseInnovationRouteQuery(routeStr) {
     mechanisms,
     verdicts,
     query,
+    page: 1,
     expandedIds: focusId ? [focusId] : [],
-    focusedComparison: focusId ? { sourceId: "", targetId: focusId } : null,
+    focusedComparison: focusId ? { sourceId: "", targetId: focusId, pendingAutoPage: true } : null,
     preJumpFilterSnapshot: null,
     filterRelaxedNotice: "",
   };
@@ -117,12 +137,36 @@ export function renderInnovationsView({
   payload,
   filterState,
   onUpdateFilterState,
+  readerState = {},
   actions,
   registerCleanup = null,
+  registerStateSync = null,
+  registerMount = null,
+  registerPaginationHandler = null,
+  onPageChanged = null,
+  searchDebounceMs = 150,
 }) {
   const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
   const motionScope = createMotionScope();
   let activeResultsMotionHandle = null;
+  let currentReaderState = readerState || {};
+  let currentPagination = null;
+  let isMounted = false;
+  let pendingInitialFocusScrollId = "";
+
+  function getCurrentPageSize() {
+    return normalizePageSize(
+      currentReaderState.listPageSize,
+      LIST_PAGE_SIZES,
+      DEFAULT_LIST_PAGE_SIZE
+    );
+  }
+
+  const searchDebouncer = createDebouncedTask((committedQuery) => {
+    if (committedQuery !== state.query) {
+      commitSearchQuery(committedQuery);
+    }
+  }, searchDebounceMs);
 
   function cancelResultsMotion() {
     if (activeResultsMotionHandle) {
@@ -132,6 +176,7 @@ export function renderInnovationsView({
   }
 
   registerCleanup?.(() => {
+    searchDebouncer.cancel();
     cancelResultsMotion();
     motionScope.cancelAll();
   });
@@ -160,7 +205,13 @@ export function renderInnovationsView({
 
   function commitState(
     patch,
-    { rerenderBody = true, syncSearchInput = false, animateResults = true } = {}
+    {
+      rerenderBody = true,
+      syncSearchInput = false,
+      animateResults = true,
+      pageTransitionDirection = null,
+      scrollToTop = false,
+    } = {}
   ) {
     state = { ...state, ...patch };
     onUpdateFilterState?.(state);
@@ -168,8 +219,44 @@ export function renderInnovationsView({
       searchInput.value = state.query;
     }
     if (rerenderBody) {
-      renderDynamicSections({ animateResults });
+      renderDynamicSections({ animateResults, pageTransitionDirection, scrollToTop });
     }
+  }
+
+  function commitSearchQuery(nextQuery) {
+    onPageChanged?.();
+    commitState(
+      {
+        query: nextQuery,
+        page: 1,
+        preJumpFilterSnapshot: null,
+        filterRelaxedNotice: "",
+      },
+      { rerenderBody: true, syncSearchInput: false }
+    );
+  }
+
+  function flushPendingSearch({ rerenderBody = true } = {}) {
+    if (!searchDebouncer.isPending()) {
+      return false;
+    }
+    let queryChanged = false;
+    searchDebouncer.flush((nextQuery) => {
+      if (nextQuery === state.query) return;
+      queryChanged = true;
+      if (rerenderBody) {
+        commitSearchQuery(nextQuery);
+      } else {
+        state = {
+          ...state,
+          query: nextQuery,
+          page: 1,
+          preJumpFilterSnapshot: null,
+          filterRelaxedNotice: "",
+        };
+      }
+    });
+    return queryChanged;
   }
 
   const searchInput = el(doc, "input", {
@@ -180,14 +267,26 @@ export function renderInnovationsView({
     value: state.query,
     dataset: { role: "innovation-search-input" },
     onInput: (evt) => {
-      commitState(
-        {
-          query: evt.target.value,
-          preJumpFilterSnapshot: null,
-          filterRelaxedNotice: "",
-        },
-        { rerenderBody: true, syncSearchInput: false }
-      );
+      searchDebouncer.schedule(String(evt.target.value ?? ""));
+    },
+    onKeyDown: (evt) => {
+      if (evt.key === "Enter") {
+        evt.preventDefault?.();
+        if (!flushPendingSearch({ rerenderBody: true })) {
+          const currentVal = String(searchInput.value ?? "");
+          if (currentVal !== state.query) {
+            commitSearchQuery(currentVal);
+          }
+        }
+      }
+    },
+    onChange: () => {
+      if (!flushPendingSearch({ rerenderBody: true })) {
+        const currentVal = String(searchInput.value ?? "");
+        if (currentVal !== state.query) {
+          commitSearchQuery(currentVal);
+        }
+      }
     },
   });
   searchInput.value = state.query;
@@ -199,9 +298,12 @@ export function renderInnovationsView({
     dataset: { action: "preset-high-delta" },
     textContent: "高增量精筛（机制首创 / 跨界迁移）",
     onClick: () => {
+      flushPendingSearch({ rerenderBody: false });
       const active = isHighDeltaPresetActive(state.verdicts);
+      onPageChanged?.();
       commitState({
         verdicts: active ? [] : [...HIGH_DELTA_VERDICTS],
+        page: 1,
         preJumpFilterSnapshot: null,
         filterRelaxedNotice: "",
       });
@@ -214,6 +316,8 @@ export function renderInnovationsView({
     dataset: { action: "reset-innovation-filters" },
     textContent: "重置筛选",
     onClick: () => {
+      searchDebouncer.cancel();
+      onPageChanged?.();
       commitState(createEmptyInnovationFilters(), {
         rerenderBody: true,
         syncSearchInput: true,
@@ -229,6 +333,7 @@ export function renderInnovationsView({
     dataset: { action: "synthesize-filtered-innovations" },
     textContent: "横向对比命中文献（0 篇）",
     onClick: () => {
+      flushPendingSearch({ rerenderBody: true });
       if (currentMatchedPaperIds.length > 0) {
         actions.onOpenSynthesis?.(currentMatchedPaperIds);
       }
@@ -263,10 +368,35 @@ export function renderInnovationsView({
     dataset: { role: "innovation-facet-rail" },
   });
 
-  const streamHost = el(doc, "section", {
-    className: "innovation-results-column",
-    dataset: { role: "innovation-results-stream" },
+  const topPaginationHost = el(doc, "div", {
+    className: "innovations-pagination-host innovations-pagination-top",
+    dataset: { role: "innovations-pagination-top" },
   });
+
+  const comparisonHost = el(doc, "div", {
+    className: "innovations-comparison-host",
+    dataset: { role: "innovations-comparison-host" },
+  });
+
+  const resultsListEl = el(doc, "div", {
+    className: "innovations-results-list",
+    dataset: { role: "innovations-results-list" },
+  });
+
+  const bottomPaginationHost = el(doc, "div", {
+    className: "innovations-pagination-host innovations-pagination-bottom",
+    dataset: { role: "innovations-pagination-bottom" },
+  });
+
+  const streamHost = el(
+    doc,
+    "section",
+    {
+      className: "innovation-results-column",
+      dataset: { role: "innovation-results-stream" },
+    },
+    [topPaginationHost, comparisonHost, resultsListEl, bottomPaginationHost]
+  );
 
   function evaluateMatches(activeState) {
     const domainSet = new Set(activeState.domains || []);
@@ -352,43 +482,44 @@ export function renderInnovationsView({
     };
   }
 
-  function renderFacetGroup({ heading, axisName, stateKey, options, countsMap }) {
-    const selectedSet = new Set(state[stateKey] || []);
+  function buildFacetGroup({ heading, axisName, stateKey, options }) {
+    const entries = [];
     const pills = options.map((opt) => {
-      const count = countsMap.get(opt.id) || 0;
-      const isSelected = selectedSet.has(opt.id);
-      return el(
+      const countEl = el(doc, "span", {
+        className: "facet-option-count",
+        textContent: "0",
+      });
+      const buttonEl = el(
         doc,
         "button",
         {
           type: "button",
-          className: isSelected ? "facet-option is-selected" : "facet-option",
-          "aria-pressed": isSelected ? "true" : "false",
+          className: "facet-option",
+          "aria-pressed": "false",
           dataset: {
             action: "toggle-facet",
             facetAxis: axisName,
             facetId: opt.id,
-            facetCount: String(count),
+            facetCount: "0",
           },
           onClick: () => {
+            flushPendingSearch({ rerenderBody: false });
+            onPageChanged?.();
             commitState({
               [stateKey]: toggleToken(state[stateKey] || [], opt.id),
+              page: 1,
               preJumpFilterSnapshot: null,
               filterRelaxedNotice: "",
             });
           },
         },
-        [
-          el(doc, "span", { className: "facet-option-name", textContent: opt.name }),
-          el(doc, "span", {
-            className: "facet-option-count",
-            textContent: String(count),
-          }),
-        ]
+        [el(doc, "span", { className: "facet-option-name", textContent: opt.name }), countEl]
       );
+      entries.push({ optId: opt.id, buttonEl, countEl });
+      return buttonEl;
     });
 
-    return el(
+    const sectionEl = el(
       doc,
       "section",
       {
@@ -400,9 +531,70 @@ export function renderInnovationsView({
         el(doc, "div", { className: "facet-options-list" }, pills),
       ]
     );
+
+    return {
+      sectionEl,
+      sync(countsMap) {
+        const selectedSet = new Set(state[stateKey] || []);
+        for (const entry of entries) {
+          const count = countsMap.get(entry.optId) || 0;
+          const isSelected = selectedSet.has(entry.optId);
+          entry.buttonEl.className = isSelected ? "facet-option is-selected" : "facet-option";
+          entry.buttonEl.setAttribute("aria-pressed", isSelected ? "true" : "false");
+          entry.buttonEl.dataset.facetCount = String(count);
+          entry.countEl.textContent = String(count);
+        }
+      },
+    };
+  }
+
+  const facetGroups = {
+    verdict: buildFacetGroup({
+      heading: "实质增量判别",
+      axisName: "verdict",
+      stateKey: "verdicts",
+      options: verdicts,
+    }),
+    domain: buildFacetGroup({
+      heading: "研究领域",
+      axisName: "domain",
+      stateKey: "domains",
+      options: domains,
+    }),
+    bottleneck: buildFacetGroup({
+      heading: "问题痛点轴",
+      axisName: "bottleneck",
+      stateKey: "bottlenecks",
+      options: bottlenecks,
+    }),
+    mechanism: buildFacetGroup({
+      heading: "方法机制轴",
+      axisName: "mechanism",
+      stateKey: "mechanisms",
+      options: mechanisms,
+    }),
+  };
+
+  facetRailHost.replaceChildren(
+    facetGroups.verdict.sectionEl,
+    facetGroups.domain.sectionEl,
+    facetGroups.bottleneck.sectionEl,
+    facetGroups.mechanism.sectionEl
+  );
+
+  function scrollCardIntoView(innovationId) {
+    if (!innovationId) return;
+    const targetCardNode = resultsListEl.querySelector(
+      `[data-role="workbench-innovation-card"][data-innovation-id="${innovationId}"]`
+    );
+    targetCardNode?.scrollIntoView?.({
+      behavior: prefersReducedMotion(win) ? "auto" : "smooth",
+      block: "center",
+    });
   }
 
   function jumpToCompareNeighbor(sourceInn, neighbor) {
+    flushPendingSearch({ rerenderBody: false });
     const targetId = neighbor.innovation_id;
     const { matchedInnovations } = evaluateMatches(state);
     const isTargetCurrentlyVisible = matchedInnovations.some(
@@ -413,6 +605,8 @@ export function renderInnovationsView({
       new Set([...(state.expandedIds || []), sourceInn.innovation_id, targetId])
     );
 
+    onPageChanged?.();
+
     if (!isTargetCurrentlyVisible) {
       const savedSnapshot = state.preJumpFilterSnapshot || {
         domains: [...(state.domains || [])],
@@ -420,6 +614,7 @@ export function renderInnovationsView({
         mechanisms: [...(state.mechanisms || [])],
         verdicts: [...(state.verdicts || [])],
         query: state.query || "",
+        page: state.page || 1,
       };
       commitState(
         {
@@ -428,6 +623,7 @@ export function renderInnovationsView({
           mechanisms: [],
           verdicts: [],
           query: "",
+          page: 1,
           expandedIds: nextExpanded,
           focusedComparison: {
             sourceId: sourceInn.innovation_id,
@@ -442,6 +638,7 @@ export function renderInnovationsView({
       );
     } else {
       commitState({
+        page: 1,
         expandedIds: nextExpanded,
         focusedComparison: {
           sourceId: sourceInn.innovation_id,
@@ -452,10 +649,7 @@ export function renderInnovationsView({
       });
     }
 
-    const targetCardNode = streamHost.querySelector(
-      `[data-role="workbench-innovation-card"][data-innovation-id="${targetId}"]`
-    );
-    targetCardNode?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    scrollCardIntoView(targetId);
   }
 
   function renderInnovationCard(inn) {
@@ -631,7 +825,79 @@ export function renderInnovationsView({
     );
   }
 
-  function renderDynamicSections({ animateResults = false } = {}) {
+  function goToPage(nextPage, { direction = 0, scroll = true } = {}) {
+    if (flushPendingSearch({ rerenderBody: true })) {
+      return true;
+    }
+    const totalPages = currentPagination?.totalPages || 1;
+    const currentPage = state.page || 1;
+    const clamped = Math.max(
+      1,
+      Math.min(totalPages, Number.parseInt(String(nextPage ?? 1), 10) || 1)
+    );
+    if (clamped === currentPage) return false;
+    const resolvedDirection = direction !== 0 ? direction : clamped > currentPage ? 1 : -1;
+    onPageChanged?.();
+    commitState(
+      { page: clamped },
+      {
+        rerenderBody: true,
+        syncSearchInput: false,
+        animateResults: false,
+        pageTransitionDirection: resolvedDirection,
+        scrollToTop: scroll,
+      }
+    );
+    return true;
+  }
+
+  function handlePageSizeChange(nextSize) {
+    flushPendingSearch({ rerenderBody: true });
+    const normalizedNext = normalizePageSize(nextSize, LIST_PAGE_SIZES, DEFAULT_LIST_PAGE_SIZE);
+    const oldSize = getCurrentPageSize();
+    if (normalizedNext === oldSize) return;
+    const remapped = remapPageForSizeChange({
+      currentPage: state.page || 1,
+      oldPageSize: oldSize,
+      newPageSize: normalizedNext,
+      totalItems: currentPagination?.totalItems || 0,
+    });
+    state = { ...state, page: remapped };
+    onUpdateFilterState?.(state);
+    onPageChanged?.();
+    if (typeof actions.onSetListPageSize === "function") {
+      actions.onSetListPageSize(normalizedNext);
+    } else {
+      currentReaderState = { ...currentReaderState, listPageSize: normalizedNext };
+      renderDynamicSections({
+        animateResults: false,
+        pageTransitionDirection: 0,
+        scrollToTop: true,
+      });
+    }
+  }
+
+  function syncInnovationsPaginationBars(pagination) {
+    syncPaginationBars({
+      doc,
+      topHost: topPaginationHost,
+      bottomHost: bottomPaginationHost,
+      pagination,
+      scope: "innovations",
+      unitLabel: "条",
+      pageSizeOptions: LIST_PAGE_SIZES,
+      topAriaLabel: "原子创新点顶部分页",
+      bottomAriaLabel: "原子创新点底部分页",
+      onPageChange: (nextPage, { direction }) => goToPage(nextPage, { direction, scroll: true }),
+      onPageSizeChange: handlePageSizeChange,
+    });
+  }
+
+  function renderDynamicSections({
+    animateResults = false,
+    pageTransitionDirection = null,
+    scrollToTop = false,
+  } = {}) {
     cancelResultsMotion();
     const {
       matchedInnovations,
@@ -671,38 +937,23 @@ export function renderInnovationsView({
 
     summaryHost.textContent = `当前命中 ${matchedInnovations.length} / 库内总计 ${allInnovations.length} 条原子创新点`;
 
-    facetRailHost.replaceChildren(
-      renderFacetGroup({
-        heading: "实质增量判别",
-        axisName: "verdict",
-        stateKey: "verdicts",
-        options: verdicts,
-        countsMap: verdictCounts,
-      }),
-      renderFacetGroup({
-        heading: "研究领域",
-        axisName: "domain",
-        stateKey: "domains",
-        options: domains,
-        countsMap: domainCounts,
-      }),
-      renderFacetGroup({
-        heading: "问题痛点轴",
-        axisName: "bottleneck",
-        stateKey: "bottlenecks",
-        options: bottlenecks,
-        countsMap: bottleneckCounts,
-      }),
-      renderFacetGroup({
-        heading: "方法机制轴",
-        axisName: "mechanism",
-        stateKey: "mechanisms",
-        options: mechanisms,
-        countsMap: mechanismCounts,
-      })
-    );
+    facetGroups.verdict.sync(verdictCounts);
+    facetGroups.domain.sync(domainCounts);
+    facetGroups.bottleneck.sync(bottleneckCounts);
+    facetGroups.mechanism.sync(mechanismCounts);
 
     if (matchedInnovations.length === 0) {
+      currentPagination = computePagination([], {
+        page: 1,
+        pageSize: getCurrentPageSize(),
+      });
+      if (state.page !== 1) {
+        state = { ...state, page: 1 };
+        onUpdateFilterState?.(state);
+      }
+      syncInnovationsPaginationBars(currentPagination);
+      comparisonHost.replaceChildren();
+
       const emptyNotice = el(
         doc,
         "div",
@@ -721,6 +972,8 @@ export function renderInnovationsView({
             dataset: { action: "empty-reset-filters" },
             textContent: "清空全部筛选条件",
             onClick: () => {
+              searchDebouncer.cancel();
+              onPageChanged?.();
               commitState(createEmptyInnovationFilters(), {
                 rerenderBody: true,
                 syncSearchInput: true,
@@ -729,7 +982,7 @@ export function renderInnovationsView({
           }),
         ]
       );
-      streamHost.replaceChildren(emptyNotice);
+      resultsListEl.replaceChildren(emptyNotice);
       if (animateResults) {
         activeResultsMotionHandle = motionScope.track(
           animateElement(
@@ -747,24 +1000,44 @@ export function renderInnovationsView({
 
     const orderedForDisplay = [...matchedInnovations];
     const comparisonChildren = [];
+    let focusScrollTargetId = "";
 
     if (state.focusedComparison?.targetId) {
-      const sourceInn = innovationsById.get(state.focusedComparison.sourceId);
+      const sourceInn = state.focusedComparison.sourceId
+        ? innovationsById.get(state.focusedComparison.sourceId)
+        : null;
       const targetInn = innovationsById.get(state.focusedComparison.targetId);
 
       if (targetInn) {
-        const pinnedIds = [targetInn.innovation_id];
-        if (sourceInn && sourceInn.innovation_id !== targetInn.innovation_id) {
-          pinnedIds.unshift(sourceInn.innovation_id);
+        if (sourceInn) {
+          const pinnedIds = [targetInn.innovation_id];
+          if (sourceInn.innovation_id !== targetInn.innovation_id) {
+            pinnedIds.unshift(sourceInn.innovation_id);
+          }
+          const pinnedSet = new Set(pinnedIds);
+          const pinnedItems = pinnedIds
+            .map((id) => orderedForDisplay.find((item) => item.innovation_id === id))
+            .filter(Boolean);
+          const remainingItems = orderedForDisplay.filter(
+            (item) => !pinnedSet.has(item.innovation_id)
+          );
+          orderedForDisplay.splice(0, orderedForDisplay.length, ...pinnedItems, ...remainingItems);
+        } else if (state.focusedComparison.pendingAutoPage !== false) {
+          const targetPage = findPageForItemId(orderedForDisplay, targetInn.innovation_id, {
+            pageSize: getCurrentPageSize(),
+            getId: (item) => item.innovation_id,
+          });
+          state = {
+            ...state,
+            page: targetPage > 0 ? targetPage : state.page || 1,
+            focusedComparison: {
+              ...state.focusedComparison,
+              pendingAutoPage: false,
+            },
+          };
+          onUpdateFilterState?.(state);
+          focusScrollTargetId = targetInn.innovation_id;
         }
-        const pinnedSet = new Set(pinnedIds);
-        const pinnedItems = pinnedIds
-          .map((id) => orderedForDisplay.find((item) => item.innovation_id === id))
-          .filter(Boolean);
-        const remainingItems = orderedForDisplay.filter(
-          (item) => !pinnedSet.has(item.innovation_id)
-        );
-        orderedForDisplay.splice(0, orderedForDisplay.length, ...pinnedItems, ...remainingItems);
 
         comparisonChildren.push(
           el(
@@ -810,6 +1083,7 @@ export function renderInnovationsView({
                 textContent: "退出比对聚焦",
                 onClick: () => {
                   const snapshot = state.preJumpFilterSnapshot;
+                  onPageChanged?.();
                   if (snapshot) {
                     commitState(
                       {
@@ -818,6 +1092,7 @@ export function renderInnovationsView({
                         mechanisms: [...(snapshot.mechanisms || [])],
                         verdicts: [...(snapshot.verdicts || [])],
                         query: snapshot.query || "",
+                        page: snapshot.page || 1,
                         focusedComparison: null,
                         preJumpFilterSnapshot: null,
                         filterRelaxedNotice: "",
@@ -839,10 +1114,44 @@ export function renderInnovationsView({
       }
     }
 
-    const renderedCards = orderedForDisplay.map((inn) => renderInnovationCard(inn));
-    streamHost.replaceChildren(...comparisonChildren, ...renderedCards);
+    const pagination = computePagination(orderedForDisplay, {
+      page: state.page || 1,
+      pageSize: getCurrentPageSize(),
+    });
+    if (pagination.currentPage !== state.page) {
+      state = { ...state, page: pagination.currentPage };
+      onUpdateFilterState?.(state);
+    }
+    currentPagination = pagination;
 
-    if (animateResults && renderedCards.length > 0) {
+    syncInnovationsPaginationBars(pagination);
+    if (comparisonChildren.length > 0) {
+      comparisonHost.replaceChildren(...comparisonChildren);
+    } else {
+      comparisonHost.replaceChildren();
+    }
+
+    const renderedCards = pagination.pageItems.map((inn) => renderInnovationCard(inn));
+    resultsListEl.replaceChildren(...renderedCards);
+
+    if (focusScrollTargetId) {
+      if (isMounted) {
+        scrollCardIntoView(focusScrollTargetId);
+      } else {
+        pendingInitialFocusScrollId = focusScrollTargetId;
+      }
+    } else if (scrollToTop) {
+      scrollContainerToTop(topPaginationHost, { win });
+    }
+
+    if (pageTransitionDirection !== null) {
+      activeResultsMotionHandle = motionScope.track(
+        animatePageTransition(resultsListEl, {
+          direction: pageTransitionDirection,
+          win,
+        })
+      );
+    } else if (animateResults && renderedCards.length > 0) {
       activeResultsMotionHandle = motionScope.track(
         animateStagger(
           renderedCards,
@@ -856,7 +1165,46 @@ export function renderInnovationsView({
     }
   }
 
+  registerPaginationHandler?.({
+    stepPage(delta) {
+      const next = computeSteppedPage(currentPagination, delta);
+      if (!next) return false;
+      return goToPage(next.page, { direction: next.direction, scroll: true });
+    },
+  });
+
+  registerStateSync?.((nextState, { changeType = "bulk" } = {}) => {
+    currentReaderState = nextState || {};
+    if (changeType === "pageSize") {
+      renderDynamicSections({
+        animateResults: false,
+        pageTransitionDirection: 0,
+        scrollToTop: true,
+      });
+      return true;
+    }
+    if (changeType === "bulk") {
+      renderDynamicSections({ animateResults: false });
+      return true;
+    }
+    return true;
+  });
+
   renderDynamicSections({ animateResults: false });
+
+  const finalizeMount = () => {
+    isMounted = true;
+    if (pendingInitialFocusScrollId) {
+      const targetId = pendingInitialFocusScrollId;
+      pendingInitialFocusScrollId = "";
+      scrollCardIntoView(targetId);
+    }
+  };
+  if (typeof registerMount === "function") {
+    registerMount(finalizeMount);
+  } else {
+    finalizeMount();
+  }
 
   return el(
     doc,

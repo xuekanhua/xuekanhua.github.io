@@ -32,12 +32,28 @@ import {
   createEmptyInsightsState,
   parseInsightsRouteQuery,
   renderInsightsView,
+  resetInsightsPages,
 } from "./views/insights.js";
 import { renderPaperReportView } from "./views/paper.js";
 
 const DEFAULT_TOAST_DURATION_MS = 4200;
 const DEFAULT_BRAND_PULSE_DURATION_MS = 360;
 const DEFAULT_TOOLTIP_DELAY_MS = 110;
+const DEFAULT_SEARCH_DEBOUNCE_MS = 150;
+
+const PAPER_RETURN_ROUTE_BY_KIND = Object.freeze({
+  daily: "#/daily",
+  deck: "#/deck",
+  innovations: "#/innovations",
+  insights: "#/insights",
+});
+
+const PAPER_RETURN_ORIGIN_BY_ROUTE = Object.freeze({
+  "#/daily": "daily",
+  "#/deck": "deck",
+  "#/innovations": "innovations",
+  "#/insights": "insights",
+});
 
 async function defaultFetchVault() {
   const response = await fetch("./vault.enc", { cache: "no-store" });
@@ -77,6 +93,7 @@ export async function mountWorkbench({
   toastDurationMs = DEFAULT_TOAST_DURATION_MS,
   brandPulseDurationMs = DEFAULT_BRAND_PULSE_DURATION_MS,
   tooltipDelayMs = DEFAULT_TOOLTIP_DELAY_MS,
+  searchDebounceMs = DEFAULT_SEARCH_DEBOUNCE_MS,
 } = {}) {
   if (!root) {
     throw new Error("mountWorkbench requires a target root element.");
@@ -104,6 +121,7 @@ export async function mountWorkbench({
     ...(route.startsWith("#/insights") ? parseInsightsRouteQuery(route) || {} : {}),
   };
   let dailyStatusFilter = "all";
+  let dailyPage = 1;
   let deckState = createEmptyDeckState();
   let paperReturnRoute = "#/daily";
   let pendingUnlockReveal = false;
@@ -115,6 +133,7 @@ export async function mountWorkbench({
   let activeViewKind = null;
   let activeViewCleanups = [];
   let activeViewSyncHooks = [];
+  let activePaginationHandler = null;
   let toastDismissTimer = null;
   let activeToastExitHandle = null;
   let pendingFocusRafId = null;
@@ -185,6 +204,7 @@ export async function mountWorkbench({
     const cleanups = activeViewCleanups;
     activeViewCleanups = [];
     activeViewSyncHooks = [];
+    activePaginationHandler = null;
     activeViewRoot = null;
     activeViewKind = null;
     for (const fn of cleanups) {
@@ -211,8 +231,16 @@ export async function mountWorkbench({
     if (!String(targetRoute || "").startsWith("#/insights")) return;
     const parsed = parseInsightsRouteQuery(targetRoute);
     if (parsed) {
+      const pageResets = parsed.domains ? resetInsightsPages() : {};
+      if (parsed.drillSelection) {
+        pageResets.drilldownPage = 1;
+      }
+      if (parsed.selectedPaperIds) {
+        pageResets.synthesisPage = 1;
+      }
       insightsViewState = {
         ...insightsViewState,
+        ...pageResets,
         ...parsed,
       };
     }
@@ -421,7 +449,10 @@ export async function mountWorkbench({
     rememberDevice = false;
     unlockError = "";
     dailyStatusFilter = "all";
+    dailyPage = 1;
     deckState = createEmptyDeckState();
+    innovationFilterState = createEmptyInnovationFilters();
+    insightsViewState = createEmptyInsightsState();
     paperReturnRoute = "#/daily";
     pendingUnlockReveal = false;
     pendingFocusInnovationSearch = false;
@@ -441,6 +472,8 @@ export async function mountWorkbench({
       activeTab: "synthesis",
       selectedPaperIds: deduped,
       synthesisInitialized: deduped.length > 0,
+      synthesisPage: 1,
+      candidatePage: 1,
     };
     navigateTo("#/insights");
   }
@@ -467,6 +500,10 @@ export async function mountWorkbench({
       }
       const added = nextState.contrastBasketIds.includes(paperId);
       showBasketToast(paperId, added);
+    }
+
+    if (changeType === "pageSize") {
+      shortcutController.clearListFocus();
     }
 
     const handledInPlace = syncMountedViewStateInPlace(nextState, { changeType, paperId });
@@ -496,6 +533,20 @@ export async function mountWorkbench({
       onToggleBasket(paperId) {
         stateStore.toggleBasket(paperId);
         handleStateUpdate("basket", paperId);
+      },
+      onSetListPageSize(size) {
+        stateStore.setListPageSize(size);
+        handleStateUpdate("pageSize");
+      },
+      onSetDeckPageSize(size) {
+        stateStore.setDeckPageSize(size);
+        handleStateUpdate("pageSize");
+      },
+      onStepPage(delta) {
+        if (typeof activePaginationHandler?.stepPage === "function") {
+          return activePaginationHandler.stepPage(delta) === true;
+        }
+        return false;
       },
       onOpenPaper(paperId) {
         navigateTo(`#/paper/${encodeURIComponent(paperId)}`);
@@ -554,10 +605,19 @@ export async function mountWorkbench({
     const registerMount = (fn) => {
       if (typeof fn === "function") viewMountHooks.push(fn);
     };
+    const registerPaginationHandler = (handler) => {
+      activePaginationHandler = handler || null;
+    };
+    const onPageChanged = () => {
+      shortcutController.clearListFocus();
+    };
     const shellHooks = {
       registerCleanup,
       registerStateSync,
       registerMount,
+      registerPaginationHandler,
+      onPageChanged,
+      searchDebounceMs,
       showToast,
       dismissToast,
       overlayRegion: unlockedShell?.overlayRegionEl || null,
@@ -601,6 +661,7 @@ export async function mountWorkbench({
         onUpdateFilterState(nextState) {
           innovationFilterState = nextState;
         },
+        readerState: stateStore.getState(),
         actions: sharedActions,
         ...shellHooks,
       });
@@ -612,7 +673,7 @@ export async function mountWorkbench({
         payload: decryptedPayload,
         paperId,
         readerState: stateStore.getState(),
-        returnOrigin: paperReturnRoute === "#/deck" ? "deck" : "daily",
+        returnOrigin: PAPER_RETURN_ORIGIN_BY_ROUTE[paperReturnRoute] || "daily",
         actions: sharedActions,
         ...shellHooks,
       });
@@ -626,6 +687,11 @@ export async function mountWorkbench({
           if (nextStatus === "all" || nextStatus === "unread" || nextStatus === "starred") {
             dailyStatusFilter = nextStatus;
           }
+        },
+        dailyPage,
+        onChangeDailyPage(nextPage) {
+          const parsed = Number.parseInt(String(nextPage ?? 1), 10);
+          dailyPage = Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
         },
         justUnlocked,
         actions: sharedActions,
@@ -1319,6 +1385,7 @@ export async function mountWorkbench({
 
   function applyImportedState(rawJson) {
     stateStore.importBackupJson(rawJson);
+    shortcutController.clearListFocus();
     syncShellChrome({ animateNav: false });
     if (decryptedPayload && unlockedShell) {
       const handled = syncMountedViewStateInPlace(stateStore.getState(), { changeType: "bulk" });
@@ -1379,7 +1446,7 @@ export async function mountWorkbench({
     route = nextHash || "#/daily";
     const nextKind = routeKind();
     if (nextKind === "paper" && previousKind !== "paper") {
-      paperReturnRoute = previousKind === "deck" ? "#/deck" : "#/daily";
+      paperReturnRoute = PAPER_RETURN_ROUTE_BY_KIND[previousKind] || "#/daily";
     }
     const pathChanged = route.split("?")[0] !== previousPath;
     hydrateInnovationFiltersFromRoute(route);

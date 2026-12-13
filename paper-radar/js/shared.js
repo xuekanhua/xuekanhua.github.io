@@ -11,6 +11,52 @@ export const VERDICT_PRIORITY = [
   "rebranded-variant",
 ];
 
+export function createDebouncedTask(callback, delayMs = 150) {
+  const parsedDelay = Number(delayMs);
+  const effectiveDelay = Number.isFinite(parsedDelay) && parsedDelay > 0 ? parsedDelay : 0;
+  let timer = null;
+  let hasPending = false;
+  let pendingArgs = [];
+
+  function cancel() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    hasPending = false;
+    pendingArgs = [];
+  }
+
+  function flush(overrideCallback = null) {
+    if (!hasPending) return false;
+    const args = pendingArgs;
+    cancel();
+    const fn = typeof overrideCallback === "function" ? overrideCallback : callback;
+    fn?.(...args);
+    return true;
+  }
+
+  function schedule(...args) {
+    cancel();
+    if (effectiveDelay <= 0) {
+      callback?.(...args);
+      return;
+    }
+    hasPending = true;
+    pendingArgs = args;
+    timer = setTimeout(() => {
+      flush();
+    }, effectiveDelay);
+    timer?.unref?.();
+  }
+
+  function isPending() {
+    return hasPending;
+  }
+
+  return { schedule, flush, cancel, isPending };
+}
+
 export function normalizeStars(rawStars) {
   return Math.max(1, Math.min(5, Number(rawStars) || 3));
 }

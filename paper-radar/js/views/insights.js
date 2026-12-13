@@ -1,7 +1,26 @@
 import { el } from "../dom.js";
-import { animateElement, animateExit, animateStagger, createMotionScope } from "../motion.js";
+import { createSidebarIcon } from "../icons.js";
+import {
+  animateElement,
+  animateExit,
+  animatePageTransition,
+  animateStagger,
+  createMotionScope,
+} from "../motion.js";
+import {
+  computePagination,
+  computeSteppedPage,
+  DEFAULT_LIST_PAGE_SIZE,
+  LIST_PAGE_SIZES,
+  normalizePageSize,
+  remapPageForSizeChange,
+  renderPaginationBar,
+  scrollContainerToTop,
+  syncPaginationBars,
+} from "../pagination.js";
 import { renderInlineRichText, renderMathElement } from "../renderers.js";
 import {
+  createDebouncedTask,
   HIGH_DELTA_VERDICTS,
   normalizeAllInnovations,
   normalizeTargetKey,
@@ -13,6 +32,30 @@ import {
 const HIGH_DELTA_VERDICT_SET = new Set(HIGH_DELTA_VERDICTS);
 const DEFAULT_RED_OCEAN_MIN = 3;
 
+export const INSIGHTS_PAGE_KEYS = Object.freeze([
+  "targetsPage",
+  "risingPage",
+  "drilldownPage",
+  "synthesisPage",
+  "candidatePage",
+]);
+
+const SCOPE_PAGE_KEY = Object.freeze({
+  "insights-targets": "targetsPage",
+  "insights-rising": "risingPage",
+  "insights-drilldown": "drilldownPage",
+  "insights-synthesis": "synthesisPage",
+  "insights-candidates": "candidatePage",
+});
+
+export function resetInsightsPages(keys = INSIGHTS_PAGE_KEYS) {
+  const patch = {};
+  for (const key of keys) {
+    patch[key] = 1;
+  }
+  return patch;
+}
+
 export function createEmptyInsightsState() {
   return {
     domains: [],
@@ -20,6 +63,13 @@ export function createEmptyInsightsState() {
     drillSelection: null,
     selectedPaperIds: [],
     synthesisInitialized: false,
+    targetsPage: 1,
+    risingPage: 1,
+    drilldownPage: 1,
+    synthesisPage: 1,
+    candidatePanelOpen: false,
+    candidateQuery: "",
+    candidatePage: 1,
   };
 }
 
@@ -360,10 +410,24 @@ export function renderInsightsView({
   readerState,
   actions,
   registerCleanup = null,
+  registerStateSync = null,
+  registerPaginationHandler = null,
+  onPageChanged = null,
+  searchDebounceMs = 150,
 }) {
   const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
   const motionScope = createMotionScope();
+  let currentReaderState = readerState || {};
   let activeDrilldownMotionHandle = null;
+  let activeTargetsPageMotionHandle = null;
+  let activeRisingPageMotionHandle = null;
+  let activeSynthesisPageMotionHandle = null;
+  let activeCandidateDrawerMotionHandle = null;
+  let activeCandidateSearchDebouncer = null;
+
+  function cancelCandidateSearchTimer() {
+    activeCandidateSearchDebouncer?.cancel?.();
+  }
 
   function cancelDrilldownMotion() {
     if (activeDrilldownMotionHandle) {
@@ -373,7 +437,24 @@ export function renderInsightsView({
   }
 
   registerCleanup?.(() => {
+    cancelCandidateSearchTimer();
     cancelDrilldownMotion();
+    if (activeTargetsPageMotionHandle) {
+      motionScope.cancel(activeTargetsPageMotionHandle);
+      activeTargetsPageMotionHandle = null;
+    }
+    if (activeRisingPageMotionHandle) {
+      motionScope.cancel(activeRisingPageMotionHandle);
+      activeRisingPageMotionHandle = null;
+    }
+    if (activeSynthesisPageMotionHandle) {
+      motionScope.cancel(activeSynthesisPageMotionHandle);
+      activeSynthesisPageMotionHandle = null;
+    }
+    if (activeCandidateDrawerMotionHandle) {
+      motionScope.cancel(activeCandidateDrawerMotionHandle);
+      activeCandidateDrawerMotionHandle = null;
+    }
     motionScope.cancelAll();
   });
   const domains = payload.domains || [];
@@ -437,39 +518,206 @@ export function renderInsightsView({
     },
     [drilldownInner]
   );
+
+  // Persistent Atlas board hosts so board pagination never rebuilds the co-occurrence matrix
+  const targetsTopPaginationHost = el(doc, "div", {
+    className: "insights-board-pagination insights-board-pagination-top",
+    dataset: { role: "targets-pagination-top" },
+  });
+  const targetsListEl = el(doc, "ol", { className: "trend-rank-list" });
+  const targetsBottomPaginationHost = el(doc, "div", {
+    className: "insights-board-pagination insights-board-pagination-bottom",
+    dataset: { role: "targets-pagination-bottom" },
+  });
+  const targetsBoardSection = el(
+    doc,
+    "section",
+    {
+      className: "insights-trend-card",
+      dataset: { role: "top-targets-board" },
+    },
+    [
+      el(doc, "h2", {
+        className: "insights-section-heading",
+        textContent: "高频被攻击前驱靶子榜",
+      }),
+      el(doc, "p", {
+        className: "insights-section-lead",
+        textContent: "跨拼写归一聚合最常被新文献推翻或改进的代表性基线。",
+      }),
+      targetsTopPaginationHost,
+      targetsListEl,
+      targetsBottomPaginationHost,
+    ]
+  );
+
+  const risingTopPaginationHost = el(doc, "div", {
+    className: "insights-board-pagination insights-board-pagination-top",
+    dataset: { role: "rising-pagination-top" },
+  });
+  const risingListEl = el(doc, "ol", { className: "trend-rank-list" });
+  const risingBottomPaginationHost = el(doc, "div", {
+    className: "insights-board-pagination insights-board-pagination-bottom",
+    dataset: { role: "rising-pagination-bottom" },
+  });
+  const risingBoardSection = el(
+    doc,
+    "section",
+    {
+      className: "insights-trend-card",
+      dataset: { role: "rising-bottlenecks-board" },
+    },
+    [
+      el(doc, "h2", {
+        className: "insights-section-heading",
+        textContent: "近期升温痛点榜",
+      }),
+      el(doc, "p", {
+        className: "insights-section-lead",
+        textContent: `对比近 ${recentWindowDays} 天收录窗口与早期基线的攻关热度及高增量比例。`,
+      }),
+      risingTopPaginationHost,
+      risingListEl,
+      risingBottomPaginationHost,
+    ]
+  );
+
+  const trendsGridSection = el(doc, "section", { className: "insights-trends-grid" }, [
+    targetsBoardSection,
+    risingBoardSection,
+  ]);
+
   let isAtlasMounted = false;
+  let activeAnalyticsCache = null;
+  let activeSynthesisController = null;
+  let currentSynthesisPagination = null;
+  let modeSynthesisTabBtnEl = null;
+
+  // Pre-build lightweight searchable text per paper for instant candidate filtering
+  const candidateSearchCorpusById = new Map(
+    allPapers.map((paper) => {
+      const domainLabels = (paper.domains || []).map((dId) => domainNameById.get(dId) || dId);
+      const text = [
+        paper.paper_id,
+        paper.title_zh,
+        paper.title_en,
+        paper.authors_affiliation,
+        paper.publication_status,
+        ...domainLabels,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return [paper.paper_id, text];
+    })
+  );
+
+  // O(1) tracked references for matrix cells and currently mounted board items
+  const matrixCellByKey = new Map();
+  const targetItemById = new Map();
+  const risingItemById = new Map();
+  const activeHighlight = {
+    cellBtn: null,
+    targetRef: null,
+    risingRef: null,
+  };
+
+  function getCurrentListPageSize() {
+    return normalizePageSize(
+      currentReaderState.listPageSize,
+      LIST_PAGE_SIZES,
+      DEFAULT_LIST_PAGE_SIZE
+    );
+  }
+
+  function persistState(patch) {
+    state = { ...state, ...patch };
+    onUpdateInsightsState?.(state);
+  }
+
+  function clearActiveHighlight(kind = "all") {
+    if ((kind === "all" || kind === "cell") && activeHighlight.cellBtn) {
+      activeHighlight.cellBtn.classList.remove("is-selected");
+      activeHighlight.cellBtn.setAttribute("aria-pressed", "false");
+      activeHighlight.cellBtn = null;
+    }
+    if ((kind === "all" || kind === "target") && activeHighlight.targetRef) {
+      activeHighlight.targetRef.itemEl.classList.remove("is-selected");
+      activeHighlight.targetRef.triggerEl.setAttribute("aria-pressed", "false");
+      activeHighlight.targetRef = null;
+    }
+    if ((kind === "all" || kind === "rising") && activeHighlight.risingRef) {
+      activeHighlight.risingRef.itemEl.classList.remove("is-selected");
+      activeHighlight.risingRef.triggerEl.setAttribute("aria-pressed", "false");
+      activeHighlight.risingRef = null;
+    }
+  }
 
   function syncAtlasSelectionHighlights() {
+    clearActiveHighlight("all");
     const sel = state.drillSelection;
-    for (const cellBtn of Array.from(rootNode.querySelectorAll('[data-role="matrix-cell"]'))) {
-      const selected =
-        sel?.type === "cell" &&
-        sel.bottleneckId === cellBtn.dataset.bottleneckId &&
-        sel.mechanismId === cellBtn.dataset.mechanismId;
-      cellBtn.classList.toggle("is-selected", selected);
-      cellBtn.setAttribute("aria-pressed", selected ? "true" : "false");
-    }
+    if (!sel) return;
 
-    for (const item of Array.from(rootNode.querySelectorAll('[data-role="top-target-item"]'))) {
-      const selected = sel?.type === "target" && sel.targetId === item.dataset.targetId;
-      item.classList.toggle("is-selected", selected);
-      const trigger = item.querySelector('[data-action="drill-target"]');
-      if (trigger) {
-        trigger.setAttribute("aria-pressed", selected ? "true" : "false");
+    if (sel.type === "cell") {
+      const cellBtn = matrixCellByKey.get(`${sel.bottleneckId}::${sel.mechanismId}`);
+      if (cellBtn) {
+        cellBtn.classList.add("is-selected");
+        cellBtn.setAttribute("aria-pressed", "true");
+        activeHighlight.cellBtn = cellBtn;
       }
+      return;
     }
 
-    for (const item of Array.from(rootNode.querySelectorAll('[data-role="rising-bottleneck-item"]'))) {
-      const selected = sel?.type === "bottleneck" && sel.bottleneckId === item.dataset.bottleneckId;
-      item.classList.toggle("is-selected", selected);
-      const trigger = item.querySelector('[data-action="drill-rising-bottleneck"]');
-      if (trigger) {
-        trigger.setAttribute("aria-pressed", selected ? "true" : "false");
+    if (sel.type === "target") {
+      const targetRef = targetItemById.get(sel.targetId);
+      if (targetRef) {
+        targetRef.itemEl.classList.add("is-selected");
+        targetRef.triggerEl.setAttribute("aria-pressed", "true");
+        activeHighlight.targetRef = targetRef;
+      }
+      return;
+    }
+
+    if (sel.type === "bottleneck") {
+      const risingRef = risingItemById.get(sel.bottleneckId);
+      if (risingRef) {
+        risingRef.itemEl.classList.add("is-selected");
+        risingRef.triggerEl.setAttribute("aria-pressed", "true");
+        activeHighlight.risingRef = risingRef;
       }
     }
   }
 
-  function renderDrilldownIntoHost(analytics, { animate = false } = {}) {
+  function handleListPageSizeChange(nextSize, { scope = "", totalItems = 0 } = {}) {
+    const normalizedNext = normalizePageSize(nextSize, LIST_PAGE_SIZES, DEFAULT_LIST_PAGE_SIZE);
+    const oldSize = getCurrentListPageSize();
+    if (normalizedNext === oldSize) return;
+
+    const pageKey = SCOPE_PAGE_KEY[scope];
+    if (pageKey) {
+      persistState({
+        [pageKey]: remapPageForSizeChange({
+          currentPage: state[pageKey],
+          oldPageSize: oldSize,
+          newPageSize: normalizedNext,
+          totalItems,
+        }),
+      });
+    }
+    onPageChanged?.();
+
+    if (typeof actions.onSetListPageSize === "function") {
+      actions.onSetListPageSize(normalizedNext);
+    } else {
+      currentReaderState = { ...currentReaderState, listPageSize: normalizedNext };
+      syncActiveViewForPageSize();
+    }
+  }
+
+  function renderDrilldownIntoHost(
+    analytics,
+    { animate = false, pageDirection = null, scrollToTop = false } = {}
+  ) {
     cancelDrilldownMotion();
     const panel = renderDrilldownPanel(analytics);
     if (!panel) {
@@ -504,6 +752,20 @@ export function renderInsightsView({
     drilldownHost.dataset.open = "true";
     drilldownHost.classList.add("is-open");
     drilldownInner.replaceChildren(panel);
+
+    if (scrollToTop) {
+      scrollContainerToTop(drilldownHost, { win });
+    }
+
+    if (pageDirection !== null) {
+      const cardsListEl = panel.querySelector?.(".drilldown-cards-list");
+      if (cardsListEl) {
+        activeDrilldownMotionHandle = motionScope.track(
+          animatePageTransition(cardsListEl, { direction: pageDirection, win })
+        );
+      }
+      return;
+    }
 
     if (animate) {
       const panelHandle = animateElement(
@@ -540,14 +802,16 @@ export function renderInsightsView({
   }
 
   function updateDrillSelectionInPlace(nextDrillSelection) {
-    state = { ...state, drillSelection: nextDrillSelection };
-    onUpdateInsightsState?.(state);
+    persistState({
+      drillSelection: nextDrillSelection,
+      drilldownPage: 1,
+    });
     if (!isAtlasMounted || state.activeTab !== "atlas") {
       renderContent();
       return;
     }
     syncAtlasSelectionHighlights();
-    const { analytics } = resolveActiveAnalytics();
+    const analytics = activeAnalyticsCache || resolveActiveAnalytics().analytics;
     renderDrilldownIntoHost(analytics, { animate: true });
   }
 
@@ -615,7 +879,11 @@ export function renderInsightsView({
           "aria-pressed": selectedSet.size === 0 ? "true" : "false",
           dataset: { action: "clear-insights-domains" },
           textContent: "全部领域",
-          onClick: () => commitState({ domains: [] }),
+          onClick: () =>
+            commitState({
+              domains: [],
+              ...resetInsightsPages(),
+            }),
         }),
         ...domains.map((domain) =>
           el(doc, "button", {
@@ -627,6 +895,7 @@ export function renderInsightsView({
             onClick: () =>
               commitState({
                 domains: toggleToken(state.domains || [], domain.id),
+                ...resetInsightsPages(),
               }),
           })
         ),
@@ -635,6 +904,8 @@ export function renderInsightsView({
   }
 
   function renderCooccurrenceMatrix(matrix) {
+    matrixCellByKey.clear();
+    activeHighlight.cellBtn = null;
     const rows = matrix.rows || [];
     const columns = matrix.columns || [];
     const cellByKey = new Map(
@@ -715,42 +986,46 @@ export function renderInsightsView({
             ? `高增量 ${formatRatioPercent(cell.high_delta_ratio)}`
             : "空白蓝海";
 
-        return el(doc, "td", { className: "matrix-grid-td" }, [
-          el(
-            doc,
-            "button",
-            {
-              type: "button",
-              className: zoneClass,
-              "aria-pressed": isSelected ? "true" : "false",
-              dataset: {
-                role: "matrix-cell",
+        const cellBtn = el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: zoneClass,
+            "aria-pressed": isSelected ? "true" : "false",
+            dataset: {
+              role: "matrix-cell",
+              bottleneckId: row.id,
+              mechanismId: col.id,
+              count: String(cell.innovation_count),
+              highDeltaCount: String(cell.high_delta_count),
+              highDeltaRatio: String(cell.high_delta_ratio),
+              densityZone: cell.density_zone,
+            },
+            onClick: () =>
+              updateDrillSelectionInPlace({
+                type: "cell",
                 bottleneckId: row.id,
                 mechanismId: col.id,
-                count: String(cell.innovation_count),
-                highDeltaCount: String(cell.high_delta_count),
-                highDeltaRatio: String(cell.high_delta_ratio),
-                densityZone: cell.density_zone,
-              },
-              onClick: () =>
-                updateDrillSelectionInPlace({
-                  type: "cell",
-                  bottleneckId: row.id,
-                  mechanismId: col.id,
-                }),
-            },
-            [
-              el(doc, "span", {
-                className: "matrix-cell-count",
-                textContent: String(cell.innovation_count),
               }),
-              el(doc, "span", {
-                className: "matrix-cell-meta",
-                textContent: pctLabel,
-              }),
-            ]
-          ),
-        ]);
+          },
+          [
+            el(doc, "span", {
+              className: "matrix-cell-count",
+              textContent: String(cell.innovation_count),
+            }),
+            el(doc, "span", {
+              className: "matrix-cell-meta",
+              textContent: pctLabel,
+            }),
+          ]
+        );
+        matrixCellByKey.set(`${row.id}::${col.id}`, cellBtn);
+        if (isSelected) {
+          activeHighlight.cellBtn = cellBtn;
+        }
+
+        return el(doc, "td", { className: "matrix-grid-td" }, [cellBtn]);
       });
 
       return el(doc, "tr", { dataset: { bottleneckRowId: row.id } }, [
@@ -802,20 +1077,89 @@ export function renderInsightsView({
     );
   }
 
-  function renderTrendBoards(topTargets, risingBottlenecks) {
+  function syncTargetsBoard(topTargets, { animateDirection = null, scrollToTop = false } = {}) {
+    const list = Array.isArray(topTargets) ? topTargets : [];
+    const pagination = computePagination(list, {
+      page: state.targetsPage,
+      pageSize: getCurrentListPageSize(),
+    });
+    if (pagination.currentPage !== state.targetsPage) {
+      persistState({ targetsPage: pagination.currentPage });
+    }
+
+    targetItemById.clear();
+    activeHighlight.targetRef = null;
+
     const targetItems =
-      topTargets.length === 0
+      list.length === 0
         ? [
             el(doc, "li", {
               className: "trend-empty-item",
               textContent: "当前领域范围内暂无前驱靶子记录。",
             }),
           ]
-        : topTargets.map((target, idx) => {
+        : pagination.pageItems.map((target, idx) => {
+            const globalRank = pagination.startIndex + idx + 1;
             const isSelected =
               state.drillSelection?.type === "target" &&
               state.drillSelection.targetId === target.target_id;
-            return el(
+            const triggerEl = el(
+              doc,
+              "button",
+              {
+                type: "button",
+                className: "trend-rank-trigger",
+                "aria-pressed": isSelected ? "true" : "false",
+                dataset: {
+                  action: "drill-target",
+                  targetId: target.target_id,
+                },
+                onClick: () =>
+                  updateDrillSelectionInPlace({
+                    type: "target",
+                    targetId: target.target_id,
+                  }),
+              },
+              [
+                el(doc, "div", { className: "trend-rank-top" }, [
+                  el(doc, "span", {
+                    className: "trend-rank-index",
+                    textContent: `#${globalRank}`,
+                  }),
+                  el(doc, "strong", {
+                    className: "trend-rank-name",
+                    textContent: target.name,
+                  }),
+                  target.year_or_venue
+                    ? el(doc, "span", {
+                        className: "trend-rank-venue",
+                        textContent: target.year_or_venue,
+                      })
+                    : null,
+                ]),
+                el(doc, "div", { className: "trend-rank-metrics" }, [
+                  el(doc, "span", {
+                    className: "trend-metric-pill",
+                    textContent: `${target.attacking_paper_count} 篇文献攻击`,
+                  }),
+                  el(doc, "span", {
+                    className: "trend-metric-pill",
+                    textContent: `${target.innovation_count} 条关联创新点`,
+                  }),
+                  el(doc, "span", {
+                    className: "trend-metric-pill trend-metric-high-delta",
+                    textContent: `高增量 ${formatRatioPercent(target.high_delta_ratio)}`,
+                  }),
+                ]),
+                target.challenged_assumptions?.[0]
+                  ? el(doc, "p", { className: "trend-rank-excerpt" }, [
+                      "核心被挑战假设：",
+                      ...renderInlineRichText(doc, target.challenged_assumptions[0]),
+                    ])
+                  : null,
+              ]
+            );
+            const itemEl = el(
               doc,
               "li",
               {
@@ -827,83 +1171,136 @@ export function renderInsightsView({
                   innovationCount: String(target.innovation_count),
                 },
               },
-              [
-                el(
-                  doc,
-                  "button",
-                  {
-                    type: "button",
-                    className: "trend-rank-trigger",
-                    "aria-pressed": isSelected ? "true" : "false",
-                    dataset: {
-                      action: "drill-target",
-                      targetId: target.target_id,
-                    },
-                    onClick: () =>
-                      updateDrillSelectionInPlace({
-                        type: "target",
-                        targetId: target.target_id,
-                      }),
-                  },
-                  [
-                    el(doc, "div", { className: "trend-rank-top" }, [
-                      el(doc, "span", {
-                        className: "trend-rank-index",
-                        textContent: `#${idx + 1}`,
-                      }),
-                      el(doc, "strong", {
-                        className: "trend-rank-name",
-                        textContent: target.name,
-                      }),
-                      target.year_or_venue
-                        ? el(doc, "span", {
-                            className: "trend-rank-venue",
-                            textContent: target.year_or_venue,
-                          })
-                        : null,
-                    ]),
-                    el(doc, "div", { className: "trend-rank-metrics" }, [
-                      el(doc, "span", {
-                        className: "trend-metric-pill",
-                        textContent: `${target.attacking_paper_count} 篇文献攻击`,
-                      }),
-                      el(doc, "span", {
-                        className: "trend-metric-pill",
-                        textContent: `${target.innovation_count} 条关联创新点`,
-                      }),
-                      el(doc, "span", {
-                        className: "trend-metric-pill trend-metric-high-delta",
-                        textContent: `高增量 ${formatRatioPercent(target.high_delta_ratio)}`,
-                      }),
-                    ]),
-                    target.challenged_assumptions?.[0]
-                      ? el(doc, "p", { className: "trend-rank-excerpt" }, [
-                          "核心被挑战假设：",
-                          ...renderInlineRichText(doc, target.challenged_assumptions[0]),
-                        ])
-                      : null,
-                  ]
-                ),
-              ]
+              [triggerEl]
             );
+            const ref = { itemEl, triggerEl };
+            targetItemById.set(target.target_id, ref);
+            if (isSelected) {
+              activeHighlight.targetRef = ref;
+            }
+            return itemEl;
           });
 
+    targetsListEl.replaceChildren(...targetItems);
+
+    const onTargetsPageChange = (nextPage, { direction }) => {
+      persistState({ targetsPage: nextPage });
+      onPageChanged?.();
+      syncTargetsBoard(activeAnalyticsCache?.top_attacked_targets || list, {
+        animateDirection: direction,
+        scrollToTop: true,
+      });
+    };
+    const onTargetsSizeChange = (nextSize) =>
+      handleListPageSizeChange(nextSize, {
+        scope: "insights-targets",
+        totalItems: pagination.totalItems,
+      });
+
+    syncPaginationBars({
+      doc,
+      topHost: targetsTopPaginationHost,
+      bottomHost: targetsBottomPaginationHost,
+      pagination,
+      scope: "insights-targets",
+      unitLabel: "个靶子",
+      pageSizeOptions: LIST_PAGE_SIZES,
+      topAriaLabel: "前驱靶子榜顶部分页",
+      bottomAriaLabel: "前驱靶子榜底部分页",
+      onPageChange: onTargetsPageChange,
+      onPageSizeChange: onTargetsSizeChange,
+    });
+
+    if (scrollToTop) {
+      scrollContainerToTop(targetsBoardSection, { win });
+    }
+    if (animateDirection !== null) {
+      if (activeTargetsPageMotionHandle) {
+        motionScope.cancel(activeTargetsPageMotionHandle);
+      }
+      activeTargetsPageMotionHandle = motionScope.track(
+        animatePageTransition(targetsListEl, { direction: animateDirection, win })
+      );
+    }
+  }
+
+  function syncRisingBoard(
+    risingBottlenecks,
+    { animateDirection = null, scrollToTop = false } = {}
+  ) {
+    const list = Array.isArray(risingBottlenecks) ? risingBottlenecks : [];
+    const pagination = computePagination(list, {
+      page: state.risingPage,
+      pageSize: getCurrentListPageSize(),
+    });
+    if (pagination.currentPage !== state.risingPage) {
+      persistState({ risingPage: pagination.currentPage });
+    }
+
+    risingItemById.clear();
+    activeHighlight.risingRef = null;
+
     const risingItems =
-      risingBottlenecks.length === 0
+      list.length === 0
         ? [
             el(doc, "li", {
               className: "trend-empty-item",
               textContent: "当前领域范围内暂无升温痛点数据。",
             }),
           ]
-        : risingBottlenecks.map((item, idx) => {
+        : pagination.pageItems.map((item, idx) => {
+            const globalRank = pagination.startIndex + idx + 1;
             const isSelected =
               state.drillSelection?.type === "bottleneck" &&
               state.drillSelection.bottleneckId === item.bottleneck_id;
             const momentumSign =
               item.momentum_delta > 0 ? `+${item.momentum_delta}` : String(item.momentum_delta);
 
-            return el(
+            const triggerEl = el(
+              doc,
+              "button",
+              {
+                type: "button",
+                className: "trend-rank-trigger",
+                "aria-pressed": isSelected ? "true" : "false",
+                dataset: {
+                  action: "drill-rising-bottleneck",
+                  bottleneckId: item.bottleneck_id,
+                },
+                onClick: () =>
+                  updateDrillSelectionInPlace({
+                    type: "bottleneck",
+                    bottleneckId: item.bottleneck_id,
+                  }),
+              },
+              [
+                el(doc, "div", { className: "trend-rank-top" }, [
+                  el(doc, "span", {
+                    className: "trend-rank-index",
+                    textContent: `#${globalRank}`,
+                  }),
+                  el(doc, "strong", {
+                    className: "trend-rank-name",
+                    textContent: item.name,
+                  }),
+                ]),
+                el(doc, "div", { className: "trend-rank-metrics" }, [
+                  el(doc, "span", {
+                    className: "trend-metric-pill",
+                    textContent: `近 ${recentWindowDays} 天新增 ${item.recent_innovation_count} / 总计 ${item.total_innovation_count}`,
+                  }),
+                  el(doc, "span", {
+                    className: "trend-metric-pill",
+                    textContent: `动量差 ${momentumSign}`,
+                  }),
+                  el(doc, "span", {
+                    className: "trend-metric-pill trend-metric-high-delta",
+                    textContent: `高增量 ${formatRatioPercent(item.high_delta_ratio)}`,
+                  }),
+                ]),
+              ]
+            );
+            const itemEl = el(
               doc,
               "li",
               {
@@ -915,95 +1312,63 @@ export function renderInsightsView({
                   totalCount: String(item.total_innovation_count),
                 },
               },
-              [
-                el(
-                  doc,
-                  "button",
-                  {
-                    type: "button",
-                    className: "trend-rank-trigger",
-                    "aria-pressed": isSelected ? "true" : "false",
-                    dataset: {
-                      action: "drill-rising-bottleneck",
-                      bottleneckId: item.bottleneck_id,
-                    },
-                    onClick: () =>
-                      updateDrillSelectionInPlace({
-                        type: "bottleneck",
-                        bottleneckId: item.bottleneck_id,
-                      }),
-                  },
-                  [
-                    el(doc, "div", { className: "trend-rank-top" }, [
-                      el(doc, "span", {
-                        className: "trend-rank-index",
-                        textContent: `#${idx + 1}`,
-                      }),
-                      el(doc, "strong", {
-                        className: "trend-rank-name",
-                        textContent: item.name,
-                      }),
-                    ]),
-                    el(doc, "div", { className: "trend-rank-metrics" }, [
-                      el(doc, "span", {
-                        className: "trend-metric-pill",
-                        textContent: `近 ${recentWindowDays} 天新增 ${item.recent_innovation_count} / 总计 ${item.total_innovation_count}`,
-                      }),
-                      el(doc, "span", {
-                        className: "trend-metric-pill",
-                        textContent: `动量差 ${momentumSign}`,
-                      }),
-                      el(doc, "span", {
-                        className: "trend-metric-pill trend-metric-high-delta",
-                        textContent: `高增量 ${formatRatioPercent(item.high_delta_ratio)}`,
-                      }),
-                    ]),
-                  ]
-                ),
-              ]
+              [triggerEl]
             );
+            const ref = { itemEl, triggerEl };
+            risingItemById.set(item.bottleneck_id, ref);
+            if (isSelected) {
+              activeHighlight.risingRef = ref;
+            }
+            return itemEl;
           });
 
-    return el(doc, "section", { className: "insights-trends-grid" }, [
-      el(
-        doc,
-        "section",
-        {
-          className: "insights-trend-card",
-          dataset: { role: "top-targets-board" },
-        },
-        [
-          el(doc, "h2", {
-            className: "insights-section-heading",
-            textContent: "高频被攻击前驱靶子榜",
-          }),
-          el(doc, "p", {
-            className: "insights-section-lead",
-            textContent: "跨拼写归一聚合最常被新文献推翻或改进的代表性基线。",
-          }),
-          el(doc, "ol", { className: "trend-rank-list" }, targetItems),
-        ]
-      ),
-      el(
-        doc,
-        "section",
-        {
-          className: "insights-trend-card",
-          dataset: { role: "rising-bottlenecks-board" },
-        },
-        [
-          el(doc, "h2", {
-            className: "insights-section-heading",
-            textContent: "近期升温痛点榜",
-          }),
-          el(doc, "p", {
-            className: "insights-section-lead",
-            textContent: `对比近 ${recentWindowDays} 天收录窗口与早期基线的攻关热度及高增量比例。`,
-          }),
-          el(doc, "ol", { className: "trend-rank-list" }, risingItems),
-        ]
-      ),
-    ]);
+    risingListEl.replaceChildren(...risingItems);
+
+    const onRisingPageChange = (nextPage, { direction }) => {
+      persistState({ risingPage: nextPage });
+      onPageChanged?.();
+      syncRisingBoard(activeAnalyticsCache?.rising_bottlenecks || list, {
+        animateDirection: direction,
+        scrollToTop: true,
+      });
+    };
+    const onRisingSizeChange = (nextSize) =>
+      handleListPageSizeChange(nextSize, {
+        scope: "insights-rising",
+        totalItems: pagination.totalItems,
+      });
+
+    syncPaginationBars({
+      doc,
+      topHost: risingTopPaginationHost,
+      bottomHost: risingBottomPaginationHost,
+      pagination,
+      scope: "insights-rising",
+      unitLabel: "个痛点",
+      pageSizeOptions: LIST_PAGE_SIZES,
+      topAriaLabel: "升温痛点榜顶部分页",
+      bottomAriaLabel: "升温痛点榜底部分页",
+      onPageChange: onRisingPageChange,
+      onPageSizeChange: onRisingSizeChange,
+    });
+
+    if (scrollToTop) {
+      scrollContainerToTop(risingBoardSection, { win });
+    }
+    if (animateDirection !== null) {
+      if (activeRisingPageMotionHandle) {
+        motionScope.cancel(activeRisingPageMotionHandle);
+      }
+      activeRisingPageMotionHandle = motionScope.track(
+        animatePageTransition(risingListEl, { direction: animateDirection, win })
+      );
+    }
+  }
+
+  function renderTrendBoards(topTargets, risingBottlenecks) {
+    syncTargetsBoard(topTargets);
+    syncRisingBoard(risingBottlenecks);
+    return trendsGridSection;
   }
 
   function resolveDrilldownContext(analytics) {
@@ -1105,6 +1470,7 @@ export function renderInsightsView({
               activeTab: "synthesis",
               selectedPaperIds: [...ctx.paperIds],
               synthesisInitialized: true,
+              synthesisPage: 1,
             }),
         })
       );
@@ -1176,7 +1542,45 @@ export function renderInsightsView({
         ])
       );
 
-      const cards = ctx.matchedInnovations.map((inn) => {
+      const drillPagination = computePagination(ctx.matchedInnovations, {
+        page: state.drilldownPage,
+        pageSize: getCurrentListPageSize(),
+      });
+      if (drillPagination.currentPage !== state.drilldownPage) {
+        persistState({ drilldownPage: drillPagination.currentPage });
+      }
+
+      const onDrillPageChange = (nextPage, { direction }) => {
+        persistState({ drilldownPage: nextPage });
+        onPageChanged?.();
+        renderDrilldownIntoHost(analytics, {
+          animate: false,
+          pageDirection: direction,
+          scrollToTop: true,
+        });
+      };
+      const onDrillSizeChange = (nextSize) =>
+        handleListPageSizeChange(nextSize, {
+          scope: "insights-drilldown",
+          totalItems: drillPagination.totalItems,
+        });
+
+      const drillTopBar = renderPaginationBar({
+        doc,
+        variant: "top",
+        scope: "insights-drilldown",
+        pagination: drillPagination,
+        unitLabel: "条",
+        pageSizeOptions: LIST_PAGE_SIZES,
+        ariaLabel: "下钻原子创新点顶部分页",
+        onPageChange: onDrillPageChange,
+        onPageSizeChange: onDrillSizeChange,
+      });
+      if (drillTopBar) {
+        bodyChildren.push(drillTopBar);
+      }
+
+      const cards = drillPagination.pageItems.map((inn) => {
         const verdictId = inn.substantive_delta_verdict || "";
         const verdictLabel = verdictNameById.get(verdictId) || verdictId || "未标注判别";
         const parentPaper = paperById.get(inn.paper_id);
@@ -1271,6 +1675,21 @@ export function renderInsightsView({
       });
 
       bodyChildren.push(el(doc, "div", { className: "drilldown-cards-list" }, cards));
+
+      const drillBottomBar = renderPaginationBar({
+        doc,
+        variant: "bottom",
+        scope: "insights-drilldown",
+        pagination: drillPagination,
+        unitLabel: "条",
+        pageSizeOptions: LIST_PAGE_SIZES,
+        ariaLabel: "下钻原子创新点底部分页",
+        onPageChange: onDrillPageChange,
+        onPageSizeChange: onDrillSizeChange,
+      });
+      if (drillBottomBar) {
+        bodyChildren.push(drillBottomBar);
+      }
     }
 
     return el(
@@ -1307,7 +1726,7 @@ export function renderInsightsView({
 
   function resolveValidBasketIds() {
     return Array.from(
-      new Set((readerState?.contrastBasketIds || []).filter((id) => paperById.has(id)))
+      new Set((currentReaderState?.contrastBasketIds || []).filter((id) => paperById.has(id)))
     );
   }
 
@@ -1330,6 +1749,21 @@ export function renderInsightsView({
     const activeSynthIds = resolveSynthesisPaperIds(scopedPapers);
     const validBasketIds = resolveValidBasketIds();
 
+    const synthTabBtn = el(doc, "button", {
+      type: "button",
+      className: isSynthesis ? "insights-mode-tab is-active" : "insights-mode-tab",
+      "aria-pressed": isSynthesis ? "true" : "false",
+      dataset: { action: "switch-insights-tab", tab: "synthesis" },
+      textContent: `多篇横向对比表（${activeSynthIds.length} 篇）`,
+      onClick: () =>
+        commitState({
+          activeTab: "synthesis",
+          selectedPaperIds: activeSynthIds,
+          synthesisInitialized: true,
+        }),
+    });
+    modeSynthesisTabBtnEl = synthTabBtn;
+
     return el(
       doc,
       "section",
@@ -1348,19 +1782,7 @@ export function renderInsightsView({
             textContent: "痛点-机制热力图与趋势榜",
             onClick: () => commitState({ activeTab: "atlas" }),
           }),
-          el(doc, "button", {
-            type: "button",
-            className: isSynthesis ? "insights-mode-tab is-active" : "insights-mode-tab",
-            "aria-pressed": isSynthesis ? "true" : "false",
-            dataset: { action: "switch-insights-tab", tab: "synthesis" },
-            textContent: `多篇横向对比表（${activeSynthIds.length} 篇）`,
-            onClick: () =>
-              commitState({
-                activeTab: "synthesis",
-                selectedPaperIds: activeSynthIds,
-                synthesisInitialized: true,
-              }),
-          }),
+          synthTabBtn,
         ]),
         el(doc, "div", { className: "insights-mode-shortcuts" }, [
           el(doc, "button", {
@@ -1374,6 +1796,7 @@ export function renderInsightsView({
                 activeTab: "synthesis",
                 selectedPaperIds: validBasketIds,
                 synthesisInitialized: true,
+                synthesisPage: 1,
               }),
           }),
           el(doc, "button", {
@@ -1387,6 +1810,7 @@ export function renderInsightsView({
                 activeTab: "synthesis",
                 selectedPaperIds: scopedPapers.map((p) => p.paper_id),
                 synthesisInitialized: true,
+                synthesisPage: 1,
               }),
           }),
         ]),
@@ -1723,14 +2147,361 @@ export function renderInsightsView({
     );
   }
 
-  function renderSynthesisWorkspace(scopedPapers) {
-    const activeSelectedIds = resolveSynthesisPaperIds(scopedPapers);
-    const selectedSet = new Set(activeSelectedIds);
-    const selectedPapers = activeSelectedIds.map((id) => paperById.get(id)).filter(Boolean);
+  function filterCandidatePapers(candidatePapers, queryText) {
+    const trimmed = String(queryText || "").trim().toLowerCase();
+    if (!trimmed) return candidatePapers;
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return candidatePapers;
+    return candidatePapers.filter((paper) => {
+      const corpus = candidateSearchCorpusById.get(paper.paper_id) || "";
+      return tokens.every((tok) => corpus.includes(tok));
+    });
+  }
 
-    const candidateIds = new Set(scopedPapers.map((p) => p.paper_id));
-    const extraSelectedPapers = selectedPapers.filter((p) => !candidateIds.has(p.paper_id));
-    const candidatePapers = [...scopedPapers, ...extraSelectedPapers];
+  function renderSynthesisWorkspace(scopedPapers) {
+    cancelCandidateSearchTimer();
+
+    const getSelectionSnapshot = () => {
+      const activeSelectedIds = resolveSynthesisPaperIds(scopedPapers);
+      const selectedSet = new Set(activeSelectedIds);
+      const selectedPapers = activeSelectedIds.map((id) => paperById.get(id)).filter(Boolean);
+      const candidateIds = new Set(scopedPapers.map((p) => p.paper_id));
+      const extraSelectedPapers = selectedPapers.filter((p) => !candidateIds.has(p.paper_id));
+      const candidatePapers = [...scopedPapers, ...extraSelectedPapers];
+      return { activeSelectedIds, selectedSet, selectedPapers, candidatePapers };
+    };
+
+    const selectorLeadEl = el(doc, "p", { className: "insights-section-lead" });
+    const summaryBadgeEl = el(doc, "span", {
+      className: "synthesis-selector-summary",
+      dataset: { role: "synthesis-selector-summary" },
+    });
+
+    const toggleCandidatesLabelEl = el(doc, "span", {
+      className: "synthesis-toggle-label",
+    });
+    const toggleCandidatesChevronEl = createSidebarIcon(doc, "chevron-right", {
+      size: 14,
+      className: "synthesis-toggle-chevron",
+    });
+    const toggleCandidatesBtn = el(
+      doc,
+      "button",
+      {
+        type: "button",
+        className: "btn synthesis-candidates-toggle-btn",
+        "aria-expanded": state.candidatePanelOpen ? "true" : "false",
+        dataset: { action: "toggle-synthesis-candidates" },
+        onClick: () => {
+          flushCandidateSearch({ skipRender: true });
+          const nextOpen = !state.candidatePanelOpen;
+          persistState({ candidatePanelOpen: nextOpen });
+          syncCandidateDrawer({ animateOpen: nextOpen });
+        },
+      },
+      [toggleCandidatesChevronEl, toggleCandidatesLabelEl]
+    );
+
+    const clearSelectionBtn = el(doc, "button", {
+      type: "button",
+      className: "btn",
+      dataset: { action: "clear-synthesis-selection" },
+      textContent: "清空所选",
+      onClick: () => {
+        persistState({
+          selectedPaperIds: [],
+          synthesisInitialized: true,
+          synthesisPage: 1,
+        });
+        onPageChanged?.();
+        syncSelectorHeader();
+        syncCandidateList();
+        syncSynthesisTable({ animateDirection: 0 });
+      },
+    });
+
+    const candidateDrawerHost = el(doc, "div", {
+      className: "synthesis-candidate-drawer-host",
+      dataset: { role: "synthesis-candidate-drawer-host" },
+    });
+
+    let candidateSearchInputEl = null;
+    let candidateClearQueryBtnEl = null;
+    let candidateMatchCountEl = null;
+    let candidateTopPaginationHostEl = null;
+    let candidatePillsHostEl = null;
+    let candidatePaginationHostEl = null;
+
+    const applyCandidateQueryNow = (nextQuery) => {
+      const normalized = String(nextQuery ?? "");
+      if (normalized === state.candidateQuery && state.candidatePage === 1) {
+        syncCandidateList();
+        return;
+      }
+      persistState({
+        candidateQuery: normalized,
+        candidatePage: 1,
+      });
+      syncCandidateList();
+    };
+
+    const candidateSearchDebouncer = createDebouncedTask(
+      (committed) => applyCandidateQueryNow(committed),
+      searchDebounceMs
+    );
+    activeCandidateSearchDebouncer = candidateSearchDebouncer;
+
+    function flushCandidateSearch({ skipRender = false } = {}) {
+      let queryChanged = false;
+      candidateSearchDebouncer.flush((committed) => {
+        const normalized = String(committed ?? "");
+        if (normalized !== state.candidateQuery) {
+          queryChanged = true;
+        }
+        if (skipRender) {
+          persistState({
+            candidateQuery: normalized,
+            candidatePage: 1,
+          });
+          return;
+        }
+        applyCandidateQueryNow(normalized);
+      });
+      return queryChanged;
+    }
+
+    function syncSelectorHeader() {
+      const { selectedPapers, candidatePapers } = getSelectionSnapshot();
+      selectorLeadEl.textContent = `当前已并排对齐 ${selectedPapers.length} 篇文献。可展开候选区检索勾选参比集合，或从对比篮与筛选结果一键批量载入。`;
+      summaryBadgeEl.textContent = `已选 ${selectedPapers.length} / ${candidatePapers.length} 篇候选文献`;
+      toggleCandidatesBtn.setAttribute("aria-expanded", state.candidatePanelOpen ? "true" : "false");
+      toggleCandidatesBtn.classList.toggle("is-expanded", Boolean(state.candidatePanelOpen));
+      toggleCandidatesLabelEl.textContent = state.candidatePanelOpen
+        ? "收起候选文献"
+        : `展开选择候选文献（${candidatePapers.length} 篇）`;
+      if (selectedPapers.length === 0) {
+        clearSelectionBtn.setAttribute("disabled", "");
+      } else {
+        clearSelectionBtn.removeAttribute("disabled");
+      }
+      if (modeSynthesisTabBtnEl) {
+        modeSynthesisTabBtnEl.textContent = `多篇横向对比表（${selectedPapers.length} 篇）`;
+      }
+    }
+
+    function syncCandidateList() {
+      if (!state.candidatePanelOpen || !candidatePillsHostEl || !candidatePaginationHostEl) {
+        return;
+      }
+      const { activeSelectedIds, selectedSet, candidatePapers } = getSelectionSnapshot();
+      const filteredCandidates = filterCandidatePapers(candidatePapers, state.candidateQuery);
+      const candidatePagination = computePagination(filteredCandidates, {
+        page: state.candidatePage,
+        pageSize: getCurrentListPageSize(),
+      });
+      if (candidatePagination.currentPage !== state.candidatePage) {
+        persistState({ candidatePage: candidatePagination.currentPage });
+      }
+
+      if (candidateMatchCountEl) {
+        candidateMatchCountEl.textContent = state.candidateQuery.trim()
+          ? `匹配 ${filteredCandidates.length} / ${candidatePapers.length} 篇`
+          : `共 ${candidatePapers.length} 篇候选`;
+      }
+      if (candidateClearQueryBtnEl) {
+        if (state.candidateQuery.trim()) {
+          candidateClearQueryBtnEl.removeAttribute("disabled");
+        } else {
+          candidateClearQueryBtnEl.setAttribute("disabled", "");
+        }
+      }
+
+      if (filteredCandidates.length === 0) {
+        candidatePillsHostEl.replaceChildren(
+          el(doc, "p", {
+            className: "synthesis-candidate-empty",
+            textContent: "当前关键词未匹配到候选文献，可清空搜索词浏览全部候选。",
+          })
+        );
+        candidateTopPaginationHostEl?.replaceChildren();
+        candidatePaginationHostEl.replaceChildren();
+        return;
+      }
+
+      const pillNodes = candidatePagination.pageItems.map((paper) => {
+        const isPicked = selectedSet.has(paper.paper_id);
+        return el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: isPicked ? "synthesis-paper-pill is-selected" : "synthesis-paper-pill",
+            "aria-pressed": isPicked ? "true" : "false",
+            dataset: {
+              action: "toggle-synthesis-paper",
+              paperId: paper.paper_id,
+            },
+            onClick: () => {
+              const nextIds = toggleToken(activeSelectedIds, paper.paper_id);
+              const nextPagination = computePagination(
+                nextIds.map((id) => paperById.get(id)).filter(Boolean),
+                {
+                  page: state.synthesisPage,
+                  pageSize: getCurrentListPageSize(),
+                }
+              );
+              persistState({
+                selectedPaperIds: nextIds,
+                synthesisInitialized: true,
+                synthesisPage: nextPagination.currentPage,
+              });
+              onPageChanged?.();
+              syncSelectorHeader();
+              syncCandidateList();
+              syncSynthesisTable();
+            },
+          },
+          renderInlineRichText(doc, paper.title_zh || paper.title_en || paper.paper_id)
+        );
+      });
+      candidatePillsHostEl.replaceChildren(...pillNodes);
+
+      syncPaginationBars({
+        doc,
+        topHost: candidateTopPaginationHostEl,
+        bottomHost: candidatePaginationHostEl,
+        pagination: candidatePagination,
+        scope: "insights-candidates",
+        unitLabel: "篇",
+        pageSizeOptions: LIST_PAGE_SIZES,
+        topAriaLabel: "对比候选文献顶部分页",
+        bottomAriaLabel: "对比候选文献底部分页",
+        onPageChange: (nextPage) => {
+          if (flushCandidateSearch()) return;
+          persistState({ candidatePage: nextPage });
+          syncCandidateList();
+        },
+        onPageSizeChange: (nextSize) => {
+          flushCandidateSearch();
+          const freshTotal = filterCandidatePapers(
+            getSelectionSnapshot().candidatePapers,
+            state.candidateQuery
+          ).length;
+          handleListPageSizeChange(nextSize, {
+            scope: "insights-candidates",
+            totalItems: freshTotal,
+          });
+        },
+      });
+    }
+
+    function syncCandidateDrawer({ animateOpen = false } = {}) {
+      syncSelectorHeader();
+      if (activeCandidateDrawerMotionHandle) {
+        motionScope.cancel(activeCandidateDrawerMotionHandle);
+        activeCandidateDrawerMotionHandle = null;
+      }
+      if (!state.candidatePanelOpen) {
+        candidateSearchInputEl = null;
+        candidateClearQueryBtnEl = null;
+        candidateMatchCountEl = null;
+        candidateTopPaginationHostEl = null;
+        candidatePillsHostEl = null;
+        candidatePaginationHostEl = null;
+        candidateDrawerHost.replaceChildren();
+        return;
+      }
+
+      candidateSearchInputEl = el(doc, "input", {
+        type: "search",
+        className: "synthesis-candidate-search-input",
+        "aria-label": "搜索候选对比文献",
+        placeholder: "按标题、编号、机构或领域筛选候选文献…",
+        value: state.candidateQuery || "",
+        dataset: { role: "synthesis-candidate-search" },
+        onInput: (evt) => {
+          const val = evt?.target?.value ?? candidateSearchInputEl.value ?? "";
+          candidateSearchDebouncer.schedule(String(val));
+        },
+        onChange: () => flushCandidateSearch(),
+        onKeyDown: (evt) => {
+          if (evt.key === "Enter") {
+            evt.preventDefault?.();
+            flushCandidateSearch();
+          }
+        },
+      });
+      candidateSearchInputEl.value = state.candidateQuery || "";
+
+      candidateClearQueryBtnEl = el(doc, "button", {
+        type: "button",
+        className: "btn synthesis-candidate-clear-btn",
+        dataset: { action: "clear-candidate-search" },
+        textContent: "清空",
+        onClick: () => {
+          candidateSearchDebouncer.cancel();
+          if (candidateSearchInputEl) {
+            candidateSearchInputEl.value = "";
+          }
+          applyCandidateQueryNow("");
+        },
+      });
+
+      candidateMatchCountEl = el(doc, "span", {
+        className: "synthesis-candidate-match-count",
+        dataset: { role: "synthesis-candidate-match-count" },
+      });
+
+      candidateTopPaginationHostEl = el(doc, "div", {
+        className: "synthesis-candidate-pagination synthesis-candidate-pagination-top",
+        dataset: { role: "synthesis-candidate-pagination-top" },
+      });
+
+      candidatePillsHostEl = el(doc, "div", {
+        className: "synthesis-paper-pills",
+        dataset: { role: "synthesis-paper-selector" },
+      });
+
+      candidatePaginationHostEl = el(doc, "div", {
+        className: "synthesis-candidate-pagination synthesis-candidate-pagination-bottom",
+        dataset: { role: "synthesis-candidate-pagination" },
+      });
+
+      const drawerEl = el(
+        doc,
+        "div",
+        {
+          className: "synthesis-candidate-drawer",
+          dataset: { role: "synthesis-candidate-drawer", open: "true" },
+        },
+        [
+          el(doc, "div", { className: "synthesis-candidate-toolbar" }, [
+            candidateSearchInputEl,
+            candidateClearQueryBtnEl,
+            candidateMatchCountEl,
+          ]),
+          candidateTopPaginationHostEl,
+          candidatePillsHostEl,
+          candidatePaginationHostEl,
+        ]
+      );
+
+      candidateDrawerHost.replaceChildren(drawerEl);
+      syncCandidateList();
+
+      if (animateOpen) {
+        activeCandidateDrawerMotionHandle = motionScope.track(
+          animateElement(
+            drawerEl,
+            {
+              opacity: [0, 1],
+              transform: ["translateY(-4px)", "translateY(0px)"],
+            },
+            { duration: 180, win }
+          )
+        );
+      }
+    }
 
     const selectorPanel = el(
       doc,
@@ -1741,122 +2512,35 @@ export function renderInsightsView({
       },
       [
         el(doc, "div", { className: "synthesis-selector-header" }, [
-          el(doc, "div", {}, [
+          el(doc, "div", { className: "synthesis-selector-heading-group" }, [
             el(doc, "h2", {
               className: "insights-section-heading",
               textContent: "多篇横向对比表",
             }),
-            el(doc, "p", {
-              className: "insights-section-lead",
-              textContent: `当前已并排对齐 ${selectedPapers.length} 篇文献。可随时点选下方文献增删参比集合，或从对比篮与筛选结果一键批量载入。`,
-            }),
+            selectorLeadEl,
           ]),
           el(doc, "div", { className: "synthesis-selector-actions" }, [
-            el(doc, "button", {
-              type: "button",
-              className: "btn",
-              disabled: selectedPapers.length === 0 ? true : undefined,
-              dataset: { action: "clear-synthesis-selection" },
-              textContent: "清空所选",
-              onClick: () =>
-                commitState({
-                  selectedPaperIds: [],
-                  synthesisInitialized: true,
-                }),
-            }),
+            summaryBadgeEl,
+            toggleCandidatesBtn,
+            clearSelectionBtn,
           ]),
         ]),
-        candidatePapers.length > 0
-          ? el(
-              doc,
-              "div",
-              {
-                className: "synthesis-paper-pills",
-                dataset: { role: "synthesis-paper-selector" },
-              },
-              candidatePapers.map((paper) => {
-                const isPicked = selectedSet.has(paper.paper_id);
-                return el(
-                  doc,
-                  "button",
-                  {
-                    type: "button",
-                    className: isPicked ? "synthesis-paper-pill is-selected" : "synthesis-paper-pill",
-                    "aria-pressed": isPicked ? "true" : "false",
-                    dataset: {
-                      action: "toggle-synthesis-paper",
-                      paperId: paper.paper_id,
-                    },
-                    onClick: () =>
-                      commitState({
-                        selectedPaperIds: toggleToken(activeSelectedIds, paper.paper_id),
-                        synthesisInitialized: true,
-                      }),
-                  },
-                  renderInlineRichText(doc, paper.title_zh || paper.title_en || paper.paper_id)
-                );
-              })
-            )
-          : null,
+        candidateDrawerHost,
       ]
     );
 
-    if (selectedPapers.length === 0) {
-      const validBasketIds = resolveValidBasketIds();
-      return el(
-        doc,
-        "section",
-        {
-          className: "synthesis-workspace-panel",
-          dataset: { role: "synthesis-table-section" },
-        },
-        [
-          selectorPanel,
-          el(
-            doc,
-            "div",
-            {
-              className: "empty-feed-notice synthesis-empty-notice",
-              dataset: { role: "synthesis-empty-notice" },
-            },
-            [
-              el(doc, "p", {
-                textContent:
-                  "尚未勾选参比文献。可点击上方任意文献标签加入横向拆表，或一键载入当前筛选范围内的全部文献。",
-              }),
-              el(doc, "div", { className: "synthesis-empty-actions" }, [
-                validBasketIds.length > 0
-                  ? el(doc, "button", {
-                      type: "button",
-                      className: "btn btn-primary",
-                      dataset: { action: "empty-load-basket-synthesis" },
-                      textContent: `载入对比篮文献（${validBasketIds.length} 篇）`,
-                      onClick: () =>
-                        commitState({
-                          selectedPaperIds: validBasketIds,
-                          synthesisInitialized: true,
-                        }),
-                    })
-                  : null,
-                scopedPapers.length > 0
-                  ? el(doc, "button", {
-                      type: "button",
-                      className: "btn",
-                      dataset: { action: "empty-load-scoped-synthesis" },
-                      textContent: `载入当前领域文献（${scopedPapers.length} 篇）`,
-                      onClick: () =>
-                        commitState({
-                          selectedPaperIds: scopedPapers.map((p) => p.paper_id),
-                          synthesisInitialized: true,
-                        }),
-                    })
-                  : null,
-              ]),
-            ]
-          ),
-        ]
-      );
-    }
+    const synthesisTopPaginationHost = el(doc, "div", {
+      className: "synthesis-pagination-host synthesis-pagination-top",
+      dataset: { role: "synthesis-pagination-top" },
+    });
+    const synthesisTableRegionHost = el(doc, "div", {
+      className: "synthesis-table-region",
+      dataset: { role: "synthesis-table-region" },
+    });
+    const synthesisBottomPaginationHost = el(doc, "div", {
+      className: "synthesis-pagination-host synthesis-pagination-bottom",
+      dataset: { role: "synthesis-pagination-bottom" },
+    });
 
     const columnSpecs = [
       { key: "paper", label: "论文与领域", sticky: true },
@@ -1868,40 +2552,185 @@ export function renderInsightsView({
       { key: "verdicts", label: "实质增量判别", sticky: false },
     ];
 
-    const thead = el(doc, "thead", {}, [
-      el(
+    function goToSynthesisPage(nextPage, { direction = 0, scroll = true } = {}) {
+      const totalPages = currentSynthesisPagination?.totalPages || 1;
+      const clamped = Math.max(
+        1,
+        Math.min(totalPages, Number.parseInt(String(nextPage ?? 1), 10) || 1)
+      );
+      if (clamped === state.synthesisPage) return false;
+      const resolvedDirection =
+        direction !== 0 ? direction : clamped > state.synthesisPage ? 1 : -1;
+      persistState({ synthesisPage: clamped });
+      onPageChanged?.();
+      syncSynthesisTable({ animateDirection: resolvedDirection, scrollToTop: scroll });
+      return true;
+    }
+
+    function syncSynthesisTable({ animateDirection = null, scrollToTop = false } = {}) {
+      const { selectedPapers } = getSelectionSnapshot();
+
+      if (selectedPapers.length === 0) {
+        currentSynthesisPagination = computePagination([], {
+          page: 1,
+          pageSize: getCurrentListPageSize(),
+        });
+        synthesisTopPaginationHost.replaceChildren();
+        synthesisBottomPaginationHost.replaceChildren();
+        const validBasketIds = resolveValidBasketIds();
+        synthesisTableRegionHost.replaceChildren(
+          el(
+            doc,
+            "div",
+            {
+              className: "empty-feed-notice synthesis-empty-notice",
+              dataset: { role: "synthesis-empty-notice" },
+            },
+            [
+              el(doc, "p", {
+                textContent:
+                  "尚未勾选参比文献。可展开上方候选文献区勾选加入横向拆表，或一键载入当前筛选范围内的全部文献。",
+              }),
+              el(doc, "div", { className: "synthesis-empty-actions" }, [
+                validBasketIds.length > 0
+                  ? el(doc, "button", {
+                      type: "button",
+                      className: "btn btn-primary",
+                      dataset: { action: "empty-load-basket-synthesis" },
+                      textContent: `载入对比篮文献（${validBasketIds.length} 篇）`,
+                      onClick: () => {
+                        persistState({
+                          selectedPaperIds: validBasketIds,
+                          synthesisInitialized: true,
+                          synthesisPage: 1,
+                        });
+                        onPageChanged?.();
+                        syncSelectorHeader();
+                        syncCandidateList();
+                        syncSynthesisTable({ animateDirection: 0 });
+                      },
+                    })
+                  : null,
+                scopedPapers.length > 0
+                  ? el(doc, "button", {
+                      type: "button",
+                      className: "btn",
+                      dataset: { action: "empty-load-scoped-synthesis" },
+                      textContent: `载入当前领域文献（${scopedPapers.length} 篇）`,
+                      onClick: () => {
+                        persistState({
+                          selectedPaperIds: scopedPapers.map((p) => p.paper_id),
+                          synthesisInitialized: true,
+                          synthesisPage: 1,
+                        });
+                        onPageChanged?.();
+                        syncSelectorHeader();
+                        syncCandidateList();
+                        syncSynthesisTable({ animateDirection: 0 });
+                      },
+                    })
+                  : null,
+              ]),
+            ]
+          )
+        );
+        return;
+      }
+
+      const pagination = computePagination(selectedPapers, {
+        page: state.synthesisPage,
+        pageSize: getCurrentListPageSize(),
+      });
+      if (pagination.currentPage !== state.synthesisPage) {
+        persistState({ synthesisPage: pagination.currentPage });
+      }
+      currentSynthesisPagination = pagination;
+
+      const onSynthPageChange = (nextPage, { direction }) =>
+        goToSynthesisPage(nextPage, { direction, scroll: true });
+      const onSynthSizeChange = (nextSize) =>
+        handleListPageSizeChange(nextSize, {
+          scope: "insights-synthesis",
+          totalItems: pagination.totalItems,
+        });
+
+      syncPaginationBars({
         doc,
-        "tr",
+        topHost: synthesisTopPaginationHost,
+        bottomHost: synthesisBottomPaginationHost,
+        pagination,
+        scope: "insights-synthesis",
+        unitLabel: "篇",
+        pageSizeOptions: LIST_PAGE_SIZES,
+        topAriaLabel: "多篇横向对比表顶部分页",
+        bottomAriaLabel: "多篇横向对比表底部分页",
+        onPageChange: onSynthPageChange,
+        onPageSizeChange: onSynthSizeChange,
+      });
+
+      const thead = el(doc, "thead", {}, [
+        el(
+          doc,
+          "tr",
+          {},
+          columnSpecs.map((col) =>
+            el(doc, "th", {
+              scope: "col",
+              className: col.sticky
+                ? "synthesis-col-header synthesis-sticky-col"
+                : "synthesis-col-header",
+              dataset: { colHeader: col.key },
+              textContent: col.label,
+            })
+          )
+        ),
+      ]);
+
+      // Lazy per-page row rendering: ONLY current page's rows execute renderInlineRichText & KaTeX!
+      const tbody = el(
+        doc,
+        "tbody",
         {},
-        columnSpecs.map((col) =>
-          el(doc, "th", {
-            scope: "col",
-            className: col.sticky
-              ? "synthesis-col-header synthesis-sticky-col"
-              : "synthesis-col-header",
-            dataset: { colHeader: col.key },
-            textContent: col.label,
-          })
-        )
-      ),
-    ]);
+        pagination.pageItems.map((paper) => renderSynthesisRow(paper))
+      );
 
-    const tbody = el(
-      doc,
-      "tbody",
-      {},
-      selectedPapers.map((paper) => renderSynthesisRow(paper))
-    );
+      const table = el(
+        doc,
+        "table",
+        {
+          className: "multi-paper-synthesis-table",
+          dataset: { role: "synthesis-table" },
+        },
+        [thead, tbody]
+      );
 
-    const table = el(
-      doc,
-      "table",
-      {
-        className: "multi-paper-synthesis-table",
-        dataset: { role: "synthesis-table" },
+      const viewportEl = el(doc, "div", { className: "synthesis-scroll-viewport" }, [table]);
+      synthesisTableRegionHost.replaceChildren(viewportEl);
+
+      if (scrollToTop) {
+        scrollContainerToTop(synthesisTopPaginationHost, { win });
+      }
+      if (animateDirection !== null) {
+        if (activeSynthesisPageMotionHandle) {
+          motionScope.cancel(activeSynthesisPageMotionHandle);
+        }
+        activeSynthesisPageMotionHandle = motionScope.track(
+          animatePageTransition(viewportEl, { direction: animateDirection, win })
+        );
+      }
+    }
+
+    syncCandidateDrawer({ animateOpen: false });
+    syncSynthesisTable();
+
+    activeSynthesisController = {
+      goToPage: goToSynthesisPage,
+      syncForPageSize() {
+        syncSelectorHeader();
+        syncCandidateList();
+        syncSynthesisTable({ animateDirection: 0 });
       },
-      [thead, tbody]
-    );
+    };
 
     return el(
       doc,
@@ -1912,13 +2741,57 @@ export function renderInsightsView({
       },
       [
         selectorPanel,
-        el(doc, "div", { className: "synthesis-scroll-viewport" }, [table]),
+        synthesisTopPaginationHost,
+        synthesisTableRegionHost,
+        synthesisBottomPaginationHost,
       ]
     );
   }
 
+  registerPaginationHandler?.({
+    stepPage(delta) {
+      if (state.activeTab !== "synthesis" || !activeSynthesisController) return false;
+      const next = computeSteppedPage(currentSynthesisPagination, delta);
+      if (!next) return false;
+      return activeSynthesisController.goToPage(next.page, {
+        direction: next.direction,
+        scroll: true,
+      });
+    },
+  });
+
+  function syncActiveViewForPageSize() {
+    if (state.activeTab === "atlas" && isAtlasMounted && activeAnalyticsCache) {
+      syncTargetsBoard(activeAnalyticsCache.top_attacked_targets, { animateDirection: 0 });
+      syncRisingBoard(activeAnalyticsCache.rising_bottlenecks, { animateDirection: 0 });
+      if (state.drillSelection) {
+        renderDrilldownIntoHost(activeAnalyticsCache, { animate: false, pageDirection: 0 });
+      }
+      return;
+    }
+    if (state.activeTab === "synthesis" && activeSynthesisController) {
+      activeSynthesisController.syncForPageSize();
+      return;
+    }
+    renderContent();
+  }
+
+  registerStateSync?.((nextState, { changeType = "bulk" } = {}) => {
+    currentReaderState = nextState || {};
+    if (changeType === "pageSize") {
+      onPageChanged?.();
+      syncActiveViewForPageSize();
+      return true;
+    }
+    if (changeType === "read" || changeType === "star") {
+      return true;
+    }
+    return false;
+  });
+
   function renderContent() {
     const { scopedPapers, analytics } = resolveActiveAnalytics();
+    activeAnalyticsCache = analytics;
     if (state.activeTab === "synthesis") {
       isAtlasMounted = false;
       cancelDrilldownMotion();
@@ -1932,6 +2805,9 @@ export function renderInsightsView({
       return;
     }
 
+    activeSynthesisController = null;
+    currentSynthesisPagination = null;
+    cancelCandidateSearchTimer();
     renderDrilldownIntoHost(analytics, { animate: false });
     isAtlasMounted = true;
     rootNode.replaceChildren(

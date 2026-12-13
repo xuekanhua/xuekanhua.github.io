@@ -314,6 +314,38 @@ export function animatePop(element, { scale = 1.08, duration = 240, win = global
   );
 }
 
+export function animatePageTransition(
+  containerEl,
+  { direction = 1, duration = 220, distancePx = 10, win = globalThis.window } = {}
+) {
+  if (!containerEl || prefersReducedMotion(win)) {
+    return NOOP_HANDLE;
+  }
+
+  let fromTransform = "translateY(6px)";
+  let toTransform = "translateY(0px)";
+  if (direction > 0) {
+    fromTransform = `translateX(${distancePx}px)`;
+    toTransform = "translateX(0px)";
+  } else if (direction < 0) {
+    fromTransform = `translateX(${-distancePx}px)`;
+    toTransform = "translateX(0px)";
+  }
+
+  return animateElement(
+    containerEl,
+    {
+      opacity: [0, 1],
+      transform: [fromTransform, toTransform],
+    },
+    {
+      duration,
+      easing: MOTION_CURVES.decelerate,
+      win,
+    }
+  );
+}
+
 export function animateStagger(
   elements,
   keyframes = { opacity: [0, 1], transform: ["translateY(8px)", "translateY(0px)"] },

@@ -1,6 +1,22 @@
 import { el } from "../dom.js";
 import { createBrandMarkSvg } from "../icons.js";
-import { animateStagger, createMotionScope } from "../motion.js";
+import {
+  animatePageTransition,
+  animateStagger,
+  createMotionScope,
+  prefersReducedMotion,
+} from "../motion.js";
+import {
+  computePagination,
+  computeSteppedPage,
+  DEFAULT_LIST_PAGE_SIZE,
+  findPageForItemId,
+  LIST_PAGE_SIZES,
+  normalizePageSize,
+  remapPageForSizeChange,
+  scrollContainerToTop,
+  syncPaginationBars,
+} from "../pagination.js";
 import { renderInlineRichText } from "../renderers.js";
 import {
   buildPublicationTierNameMap,
@@ -45,12 +61,15 @@ function sortPapersCanonical(papers) {
   });
 }
 
+function getPaperDateGroupKey(paper) {
+  return paper?.ingested_date || getPaperIssueDate(paper) || "未知日期";
+}
+
 function groupPapersByDate(papers) {
   const groups = new Map();
-  const sorted = sortPapersCanonical(papers);
 
-  for (const paper of sorted) {
-    const dateKey = paper.ingested_date || getPaperIssueDate(paper) || "未知日期";
+  for (const paper of papers || []) {
+    const dateKey = getPaperDateGroupKey(paper);
     if (!groups.has(dateKey)) {
       groups.set(dateKey, []);
     }
@@ -269,11 +288,15 @@ export function renderDailyFeedView({
   readerState,
   dailyStatusFilter = "all",
   onChangeDailyStatusFilter = null,
+  dailyPage = 1,
+  onChangeDailyPage = null,
   justUnlocked = false,
   actions,
   registerStateSync = null,
   registerCleanup = null,
   registerMount = null,
+  registerPaginationHandler = null,
+  onPageChanged = null,
 }) {
   const domains = payload.domains || [];
   const domainNameById = new Map(domains.map((d) => [d.id, d.name]));
@@ -294,20 +317,74 @@ export function renderDailyFeedView({
 
   let currentReaderState = readerState || {};
   let currentStatusFilter = normalizeStatusFilter(dailyStatusFilter);
-  let lastRenderedSignature = null;
+  const initialPageParsed = Number.parseInt(String(dailyPage ?? 1), 10);
+  let currentPage = Number.isFinite(initialPageParsed) && initialPageParsed >= 1 ? initialPageParsed : 1;
+  let currentPagination = computePagination([], {
+    page: currentPage,
+    pageSize: normalizePageSize(
+      currentReaderState.listPageSize,
+      LIST_PAGE_SIZES,
+      DEFAULT_LIST_PAGE_SIZE
+    ),
+  });
+  let lastStreamSignature = null;
+  let lastPaginationSignature = null;
+  let pageTransitionHandle = null;
+  let highlightedCardEl = null;
+  let jumpHighlightTimer = null;
+  const mountedPaperIds = new Set();
   const motionScope = createMotionScope();
 
+  function getHostWindow() {
+    return doc?.defaultView || (typeof window !== "undefined" ? window : null);
+  }
+
+  function clearJumpHighlight() {
+    if (jumpHighlightTimer) {
+      clearTimeout(jumpHighlightTimer);
+      jumpHighlightTimer = null;
+    }
+    if (highlightedCardEl) {
+      highlightedCardEl.classList.remove("is-jump-highlighted");
+      highlightedCardEl.removeAttribute("data-jump-highlighted");
+      highlightedCardEl = null;
+    }
+  }
+
+  function highlightCard(cardEl) {
+    clearJumpHighlight();
+    if (!cardEl) return;
+    highlightedCardEl = cardEl;
+    cardEl.classList.add("is-jump-highlighted");
+    cardEl.dataset.jumpHighlighted = "true";
+    jumpHighlightTimer = setTimeout(() => {
+      jumpHighlightTimer = null;
+      if (highlightedCardEl === cardEl) {
+        clearJumpHighlight();
+      }
+    }, 2200);
+    jumpHighlightTimer?.unref?.();
+  }
+
   registerCleanup?.(() => {
+    clearJumpHighlight();
+    if (pageTransitionHandle) {
+      motionScope.cancel(pageTransitionHandle);
+      pageTransitionHandle = null;
+    }
     motionScope.cancelAll();
   });
 
-  // Build reusable card entries once so in-place triage & filtering preserve DOM node identity
+  // Lazily build and cache card entries on demand so initial mount constructs ONLY current page's cards
   const cardEntryByPaperId = new Map();
-  for (const paper of allPapers) {
-    cardEntryByPaperId.set(
-      paper.paper_id,
-      buildPaperCardEntry({ doc, paper, domainNameById, publicationTierNameById, actions })
-    );
+  function getOrBuildCardEntry(paper) {
+    let entry = cardEntryByPaperId.get(paper.paper_id);
+    if (!entry) {
+      entry = buildPaperCardEntry({ doc, paper, domainNameById, publicationTierNameById, actions });
+      cardEntryByPaperId.set(paper.paper_id, entry);
+    }
+    syncCardEntry(entry);
+    return entry;
   }
 
   // Morning Brief elements
@@ -375,7 +452,7 @@ export function renderDailyFeedView({
                         highlightKind: isMechFirst ? "mechanism-first" : "high-recommendation",
                         read: "false",
                       },
-                      onClick: () => actions.onOpenPaper?.(paper.paper_id),
+                      onClick: () => handleJumpChipClick(paper.paper_id),
                     },
                     [
                       el(doc, "span", {
@@ -431,7 +508,10 @@ export function renderDailyFeedView({
           onClick: () => {
             if (currentStatusFilter === opt.id) return;
             currentStatusFilter = opt.id;
+            currentPage = 1;
             onChangeDailyStatusFilter?.(opt.id);
+            onChangeDailyPage?.(1);
+            onPageChanged?.();
             syncStatusFilterUi();
             syncSynthesisButtons();
             reconcileStream();
@@ -535,10 +615,28 @@ export function renderDailyFeedView({
     ]
   );
 
+  const topPaginationHost = el(doc, "div", {
+    className: "daily-pagination-host daily-pagination-top",
+    dataset: { role: "daily-pagination-top" },
+  });
+
   const stream = el(doc, "section", {
     className: "daily-stream",
     dataset: { role: "daily-feed" },
   });
+
+  const bottomPaginationHost = el(doc, "div", {
+    className: "daily-pagination-host daily-pagination-bottom",
+    dataset: { role: "daily-pagination-bottom" },
+  });
+
+  function getCurrentPageSize() {
+    return normalizePageSize(
+      currentReaderState.listPageSize,
+      LIST_PAGE_SIZES,
+      DEFAULT_LIST_PAGE_SIZE
+    );
+  }
 
   function getSets() {
     return {
@@ -682,7 +780,10 @@ export function renderDailyFeedView({
             textContent: "重置全部筛选",
             onClick: () => {
               currentStatusFilter = "all";
+              currentPage = 1;
               onChangeDailyStatusFilter?.("all");
+              onChangeDailyPage?.(1);
+              onPageChanged?.();
               if (getSets().selectedDomains.size > 0) {
                 actions.onClearDomains();
               } else {
@@ -707,63 +808,219 @@ export function renderDailyFeedView({
     );
   }
 
-  function reconcileStream() {
-    const visiblePapers = getVisiblePapers();
-    const grouped = groupPapersByDate(visiblePapers);
-    const signature =
-      grouped.length === 0
-        ? `empty:${currentStatusFilter}:${Array.from(getSets().selectedDomains).sort().join(",")}`
-        : grouped
-            .map(([dateKey, list]) => `${dateKey}:${list.map((p) => p.paper_id).join(",")}`)
-            .join("|");
+  function goToPage(nextPage, { direction = 0, scroll = true } = {}) {
+    const totalPages = currentPagination?.totalPages || 1;
+    const clamped = Math.max(1, Math.min(totalPages, Number.parseInt(String(nextPage ?? 1), 10) || 1));
+    if (clamped === currentPage) return false;
+    const resolvedDirection = direction !== 0 ? direction : clamped > currentPage ? 1 : -1;
+    currentPage = clamped;
+    onChangeDailyPage?.(currentPage);
+    onPageChanged?.();
+    reconcileStream({ animateDirection: resolvedDirection, scrollToTop: scroll });
+    return true;
+  }
 
-    if (signature === lastRenderedSignature) {
+  function handlePageSizeChange(nextSize) {
+    const normalizedNext = normalizePageSize(nextSize, LIST_PAGE_SIZES, DEFAULT_LIST_PAGE_SIZE);
+    const oldSize = getCurrentPageSize();
+    if (normalizedNext === oldSize) return;
+    const remapped = remapPageForSizeChange({
+      currentPage,
+      oldPageSize: oldSize,
+      newPageSize: normalizedNext,
+      totalItems: currentPagination.totalItems,
+    });
+    currentPage = remapped;
+    onChangeDailyPage?.(currentPage);
+    onPageChanged?.();
+    if (typeof actions.onSetListPageSize === "function") {
+      actions.onSetListPageSize(normalizedNext);
+    } else {
+      currentReaderState = { ...currentReaderState, listPageSize: normalizedNext };
+      reconcileStream({ animateDirection: 0, scrollToTop: true });
+    }
+  }
+
+  function handleJumpChipClick(paperId) {
+    const visiblePapers = getVisiblePapers();
+    const targetPage = findPageForItemId(visiblePapers, paperId, {
+      pageSize: getCurrentPageSize(),
+    });
+    if (targetPage > 0 && targetPage !== currentPage) {
+      const direction = targetPage > currentPage ? 1 : -1;
+      goToPage(targetPage, { direction, scroll: false });
+      const entry = cardEntryByPaperId.get(paperId);
+      if (entry?.cardEl) {
+        highlightCard(entry.cardEl);
+        try {
+          entry.cardEl.scrollIntoView?.({
+            behavior: prefersReducedMotion(getHostWindow()) ? "auto" : "smooth",
+            block: "center",
+          });
+        } catch {
+          // Ignore scroll errors in headless environments
+        }
+      }
       return;
     }
-    lastRenderedSignature = signature;
+    actions.onOpenPaper?.(paperId);
+  }
 
-    const visibleIdSet = new Set(visiblePapers.map((paper) => paper.paper_id));
-    for (const [pid, entry] of cardEntryByPaperId.entries()) {
-      if (!visibleIdSet.has(pid) && entry.cardEl.classList.contains("is-kbd-focused")) {
-        entry.cardEl.classList.remove("is-kbd-focused");
-        entry.cardEl.removeAttribute("data-kbd-focused");
+  function syncDailyPaginationBars(pagination) {
+    syncPaginationBars({
+      doc,
+      topHost: topPaginationHost,
+      bottomHost: bottomPaginationHost,
+      pagination,
+      scope: "daily",
+      unitLabel: "篇",
+      pageSizeOptions: LIST_PAGE_SIZES,
+      topAriaLabel: "晨读刊流顶部分页",
+      bottomAriaLabel: "晨读刊流底部分页",
+      onPageChange: (nextPage, { direction }) => goToPage(nextPage, { direction, scroll: true }),
+      onPageSizeChange: handlePageSizeChange,
+    });
+  }
+
+  function reconcileStream({ animateDirection = null, scrollToTop = false } = {}) {
+    const visiblePapers = getVisiblePapers();
+    const pageSize = getCurrentPageSize();
+    const pagination = computePagination(visiblePapers, {
+      page: currentPage,
+      pageSize,
+    });
+
+    if (pagination.currentPage !== currentPage) {
+      currentPage = pagination.currentPage;
+      onChangeDailyPage?.(currentPage);
+      onPageChanged?.();
+    }
+    currentPagination = pagination;
+
+    let continuedDateKey = "";
+    if (pagination.startIndex > 0 && pagination.pageItems.length > 0) {
+      const prevDateKey = getPaperDateGroupKey(visiblePapers[pagination.startIndex - 1]);
+      const firstDateKey = getPaperDateGroupKey(pagination.pageItems[0]);
+      if (prevDateKey && prevDateKey === firstDateKey) {
+        continuedDateKey = firstDateKey;
       }
     }
 
-    if (grouped.length === 0) {
-      stream.replaceChildren(buildEmptyNotice());
-      return;
+    const totalCountByDateKey = new Map();
+    for (const paper of visiblePapers) {
+      const dateKey = getPaperDateGroupKey(paper);
+      totalCountByDateKey.set(dateKey, (totalCountByDateKey.get(dateKey) || 0) + 1);
     }
 
-    const groupNodes = grouped.map(([dateKey, papers]) => {
-      const dateRail = el(doc, "aside", { className: "daily-date-rail" }, [
-        el(doc, "h2", { className: "daily-date-heading", textContent: dateKey }),
-        el(doc, "p", { className: "daily-date-count", textContent: `本期 ${papers.length} 篇` }),
-      ]);
-      const cardsCol = el(
-        doc,
-        "div",
-        { className: "daily-cards-column" },
-        papers.map((paper) => cardEntryByPaperId.get(paper.paper_id).cardEl)
-      );
-      return el(
-        doc,
-        "div",
-        {
-          className: "daily-group",
-          dataset: { role: "daily-group", date: dateKey },
-        },
-        [dateRail, cardsCol]
-      );
-    });
+    const grouped = groupPapersByDate(pagination.pageItems);
+    const streamSignature =
+      grouped.length === 0
+        ? `empty:${currentStatusFilter}:${Array.from(getSets().selectedDomains).sort().join(",")}`
+        : `cont:${continuedDateKey}|${grouped
+            .map(
+              ([dateKey, list]) =>
+                `${dateKey}:${totalCountByDateKey.get(dateKey) || list.length}:${list
+                  .map((p) => p.paper_id)
+                  .join(",")}`
+            )
+            .join("|")}`;
+    const paginationSignature = `${pagination.currentPage}:${pagination.totalPages}:${pagination.totalItems}:${pagination.pageSize}`;
 
-    stream.replaceChildren(...groupNodes);
+    const streamChanged = streamSignature !== lastStreamSignature;
+    if (streamChanged) {
+      lastStreamSignature = streamSignature;
+
+      const nextMountedIds = new Set(pagination.pageItems.map((paper) => paper.paper_id));
+      for (const prevPid of mountedPaperIds) {
+        if (!nextMountedIds.has(prevPid)) {
+          const prevEntry = cardEntryByPaperId.get(prevPid);
+          if (prevEntry?.cardEl.classList.contains("is-kbd-focused")) {
+            prevEntry.cardEl.classList.remove("is-kbd-focused");
+            prevEntry.cardEl.removeAttribute("data-kbd-focused");
+          }
+        }
+      }
+      mountedPaperIds.clear();
+      for (const pid of nextMountedIds) {
+        mountedPaperIds.add(pid);
+      }
+
+      if (grouped.length === 0) {
+        stream.replaceChildren(buildEmptyNotice());
+      } else {
+        const groupNodes = grouped.map(([dateKey, papers], groupIndex) => {
+          const isContinued = groupIndex === 0 && continuedDateKey === dateKey;
+          const totalForDate = totalCountByDateKey.get(dateKey) || papers.length;
+          const countText =
+            papers.length < totalForDate
+              ? `本页 ${papers.length} / 共 ${totalForDate} 篇`
+              : `本期 ${papers.length} 篇`;
+
+          const railChildren = [
+            el(doc, "h2", { className: "daily-date-heading", textContent: dateKey }),
+            isContinued
+              ? el(doc, "span", {
+                  className: "daily-date-continued-badge",
+                  "aria-label": "接续上一页同一收录日期",
+                  dataset: { role: "date-continued-badge" },
+                  textContent: "续",
+                })
+              : null,
+            el(doc, "p", { className: "daily-date-count", textContent: countText }),
+          ];
+
+          const dateRail = el(doc, "aside", { className: "daily-date-rail" }, railChildren);
+          const cardsCol = el(
+            doc,
+            "div",
+            { className: "daily-cards-column" },
+            papers.map((paper) => getOrBuildCardEntry(paper).cardEl)
+          );
+          return el(
+            doc,
+            "div",
+            {
+              className: "daily-group",
+              dataset: { role: "daily-group", date: dateKey },
+            },
+            [dateRail, cardsCol]
+          );
+        });
+
+        stream.replaceChildren(...groupNodes);
+      }
+    }
+
+    if (paginationSignature !== lastPaginationSignature) {
+      lastPaginationSignature = paginationSignature;
+      syncDailyPaginationBars(pagination);
+    }
+
+    if (scrollToTop) {
+      scrollContainerToTop(topPaginationHost, { win: getHostWindow() });
+    }
+    if (animateDirection !== null && streamChanged) {
+      if (pageTransitionHandle) {
+        motionScope.cancel(pageTransitionHandle);
+      }
+      pageTransitionHandle = motionScope.track(
+        animatePageTransition(stream, {
+          direction: animateDirection,
+          win: getHostWindow(),
+        })
+      );
+    }
   }
 
-  // Initial sync
-  for (const entry of cardEntryByPaperId.values()) {
-    syncCardEntry(entry);
-  }
+  registerPaginationHandler?.({
+    stepPage(delta) {
+      const next = computeSteppedPage(currentPagination, delta);
+      if (!next) return false;
+      return goToPage(next.page, { direction: next.direction, scroll: true });
+    },
+  });
+
+  // Initial sync (builds ONLY the current page's cards lazily inside reconcileStream)
   syncMorningBriefProgress();
   syncDomainPillsUi();
   syncStatusFilterUi();
@@ -775,6 +1032,9 @@ export function renderDailyFeedView({
     currentReaderState = nextState || {};
 
     if (changeType === "domain") {
+      currentPage = 1;
+      onChangeDailyPage?.(1);
+      onPageChanged?.();
       syncDomainPillsUi();
       syncStatusFilterUi();
       syncSynthesisButtons();
@@ -782,13 +1042,21 @@ export function renderDailyFeedView({
       return true;
     }
 
+    if (changeType === "pageSize") {
+      reconcileStream({ animateDirection: 0, scrollToTop: true });
+      return true;
+    }
+
     if (paperId && cardEntryByPaperId.has(paperId)) {
       const entry = cardEntryByPaperId.get(paperId);
       syncCardEntry(entry);
-      triggerCardTriagePop(entry, changeType, { motionScope });
+      if (mountedPaperIds.has(paperId)) {
+        triggerCardTriagePop(entry, changeType, { motionScope });
+      }
     } else {
-      for (const entry of cardEntryByPaperId.values()) {
-        syncCardEntry(entry);
+      for (const pid of mountedPaperIds) {
+        const entry = cardEntryByPaperId.get(pid);
+        if (entry) syncCardEntry(entry);
       }
       syncDomainPillsUi();
     }
@@ -804,7 +1072,7 @@ export function renderDailyFeedView({
 
   if (justUnlocked) {
     const runUnlockReveal = () => {
-      const visibleCards = getVisiblePapers()
+      const visibleCards = (currentPagination.pageItems || [])
         .slice(0, 6)
         .map((paper) => cardEntryByPaperId.get(paper.paper_id)?.cardEl)
         .filter(Boolean);
@@ -823,5 +1091,11 @@ export function renderDailyFeedView({
     }
   }
 
-  return el(doc, "main", { className: "daily-view-root" }, [morningBriefEl, filterTray, stream]);
+  return el(doc, "main", { className: "daily-view-root" }, [
+    morningBriefEl,
+    filterTray,
+    topPaginationHost,
+    stream,
+    bottomPaginationHost,
+  ]);
 }

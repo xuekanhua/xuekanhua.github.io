@@ -18,6 +18,29 @@ import {
   verdictSealClass,
 } from "../shared.js";
 
+const RETURN_ORIGIN_META = Object.freeze({
+  daily: Object.freeze({
+    fullLabel: "返回晨读刊流",
+    compactLabel: "返回晨读",
+    missingTargetName: "晨读刊流",
+  }),
+  deck: Object.freeze({
+    fullLabel: "返回文献速览墙",
+    compactLabel: "返回速览墙",
+    missingTargetName: "文献速览墙",
+  }),
+  innovations: Object.freeze({
+    fullLabel: "返回原子创新点检索",
+    compactLabel: "返回创新点",
+    missingTargetName: "原子创新点检索",
+  }),
+  insights: Object.freeze({
+    fullLabel: "返回规律洞察与对比",
+    compactLabel: "返回洞察",
+    missingTargetName: "规律洞察与对比",
+  }),
+});
+
 function resolvePaperWindow(doc) {
   return doc?.defaultView || (typeof window !== "undefined" ? window : null);
 }
@@ -32,10 +55,15 @@ export function renderPaperReportView({
   registerCleanup = null,
   registerStateSync = null,
 }) {
-  const isFromDeck = returnOrigin === "deck";
-  const normalizedReturnOrigin = isFromDeck ? "deck" : "daily";
-  const backFullLabel = isFromDeck ? "返回文献速览墙" : "返回晨读刊流";
-  const backCompactLabel = isFromDeck ? "返回速览墙" : "返回晨读";
+  const normalizedReturnOrigin = Object.prototype.hasOwnProperty.call(
+    RETURN_ORIGIN_META,
+    returnOrigin
+  )
+    ? returnOrigin
+    : "daily";
+  const returnMeta = RETURN_ORIGIN_META[normalizedReturnOrigin];
+  const backFullLabel = returnMeta.fullLabel;
+  const backCompactLabel = returnMeta.compactLabel;
   const handleBack = () => {
     if (typeof actions?.onBackFromPaper === "function") {
       actions.onBackFromPaper();
@@ -56,9 +84,7 @@ export function renderPaperReportView({
         el(doc, "h2", { className: "missing-heading", textContent: "未找到该文献的构思脉络报告" }),
         el(doc, "p", {
           className: "missing-copy",
-          textContent: isFromDeck
-            ? "该文献标识可能已被合并或尚未同步至当前密文包，请返回文献速览墙重新选择。"
-            : "该文献标识可能已被合并或尚未同步至当前密文包，请返回晨读刊流重新选择。",
+          textContent: `该文献标识可能已被合并或尚未同步至当前密文包，请返回${returnMeta.missingTargetName}重新选择。`,
         }),
         el(doc, "button", {
           type: "button",

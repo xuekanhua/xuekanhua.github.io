@@ -221,6 +221,8 @@ const SIDEBAR_ICON_SHAPES = {
     ["path", { d: "M13.75 8.25H14.25" }],
     ["path", { d: "M7.25 11.75H12.75" }],
   ],
+  "chevron-left": [["path", { d: "M12.25 5.25L7.5 10L12.25 14.75" }]],
+  "chevron-right": [["path", { d: "M7.75 5.25L12.5 10L7.75 14.75" }]],
 };
 
 export function createSidebarIcon(doc, name, { size = 16, className = "" } = {}) {
