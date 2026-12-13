@@ -561,13 +561,38 @@ export function moveSpringIndicator(
   return handle;
 }
 
-export function triggerBrandMorph(brandEl, { durationMs = 520, win = globalThis.window } = {}) {
-  if (!brandEl || prefersReducedMotion(win)) {
+const activeBrandMorphs = new WeakMap();
+const activeBrandPulses = new WeakMap();
+
+function createTimedClassToggle(
+  element,
+  {
+    addClass,
+    removeClasses = [addClass],
+    durationMs,
+    win = globalThis.window,
+    registry = null,
+    onStart = null,
+    onCleanup = null,
+    extra = null,
+  }
+) {
+  if (!element) {
     return NOOP_HANDLE;
   }
 
-  brandEl.classList?.remove?.("is-morphing");
-  brandEl.classList?.add?.("is-morphing");
+  const existing = registry?.get(element);
+  if (existing) {
+    existing.cancel();
+  }
+
+  if (prefersReducedMotion(win)) {
+    return NOOP_HANDLE;
+  }
+
+  element.classList?.remove?.(...removeClasses);
+  element.classList?.add?.(addClass);
+  onStart?.();
 
   let active = true;
   let resolveFinished;
@@ -575,22 +600,72 @@ export function triggerBrandMorph(brandEl, { durationMs = 520, win = globalThis.
     resolveFinished = resolve;
   });
 
+  let handle;
+  const cleanup = () => {
+    element.classList?.remove?.(...removeClasses);
+    onCleanup?.();
+    if (registry?.get(element) === handle) {
+      registry.delete(element);
+    }
+  };
+
   const timer = setTimeout(() => {
     if (!active) return;
     active = false;
-    brandEl.classList?.remove?.("is-morphing");
+    cleanup();
     resolveFinished();
   }, durationMs);
   timer?.unref?.();
 
-  return {
+  handle = {
+    ...(extra || {}),
     finished,
     cancel() {
       if (!active) return;
       active = false;
       clearTimeout(timer);
-      brandEl.classList?.remove?.("is-morphing");
+      cleanup();
       resolveFinished();
     },
   };
+
+  registry?.set(element, handle);
+  return handle;
+}
+
+export function triggerBrandMorph(brandEl, { durationMs = 520, win = globalThis.window } = {}) {
+  return createTimedClassToggle(brandEl, {
+    addClass: "is-morphing",
+    removeClasses: ["is-morphing"],
+    durationMs,
+    win,
+    registry: activeBrandMorphs,
+  });
+}
+
+export function triggerBrandTogglePulse(
+  brandEl,
+  { collapsed = false, durationMs = 360, win = globalThis.window } = {}
+) {
+  const direction = collapsed ? "collapse" : "expand";
+  const pulseClass = collapsed ? "is-pulsing-collapse" : "is-pulsing-expand";
+
+  return createTimedClassToggle(brandEl, {
+    addClass: pulseClass,
+    removeClasses: ["is-pulsing-collapse", "is-pulsing-expand"],
+    durationMs,
+    win,
+    registry: activeBrandPulses,
+    onStart() {
+      if (brandEl.dataset) {
+        brandEl.dataset.brandPulse = direction;
+      }
+    },
+    onCleanup() {
+      if (brandEl.dataset) {
+        delete brandEl.dataset.brandPulse;
+      }
+    },
+    extra: { direction },
+  });
 }

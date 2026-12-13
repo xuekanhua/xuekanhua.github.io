@@ -122,3 +122,128 @@ export function createSidebarCollapseIcon(doc) {
     ]
   );
 }
+
+const STROKE_BASE = {
+  stroke: "currentColor",
+  "stroke-width": "1.5",
+  "stroke-linecap": "round",
+  "stroke-linejoin": "round",
+};
+
+const SIDEBAR_ICON_SHAPES = {
+  daily: [
+    ["rect", { x: "3.5", y: "3", width: "13", height: "14", rx: "2" }],
+    ["path", { d: "M6.5 7H13.5" }],
+    ["path", { d: "M6.5 10.25H13.5" }],
+    ["path", { d: "M6.5 13.5H10.5" }],
+  ],
+  deck: [
+    ["rect", { x: "3", y: "3", width: "5.75", height: "5.75", rx: "1.4" }],
+    ["rect", { x: "11.25", y: "3", width: "5.75", height: "5.75", rx: "1.4" }],
+    ["rect", { x: "3", y: "11.25", width: "5.75", height: "5.75", rx: "1.4" }],
+    ["rect", { x: "11.25", y: "11.25", width: "5.75", height: "5.75", rx: "1.4" }],
+  ],
+  innovations: [
+    [
+      "path",
+      {
+        d: "M9.5 3.25C10.1 6.75 11.75 8.4 15.25 9C11.75 9.6 10.1 11.25 9.5 14.75C8.9 11.25 7.25 9.6 3.75 9C7.25 8.4 8.9 6.75 9.5 3.25Z",
+      },
+    ],
+    ["path", { d: "M15.25 13V16.5" }],
+    ["path", { d: "M13.5 14.75H17" }],
+  ],
+  insights: [
+    ["path", { d: "M3.5 16.25H16.5" }],
+    ["path", { d: "M6 13.25V10" }],
+    ["path", { d: "M10 13.25V6.5" }],
+    ["path", { d: "M14 13.25V4.25" }],
+  ],
+  basket: [
+    ["path", { d: "M4.5 8.5L6.75 4.25" }],
+    ["path", { d: "M15.5 8.5L13.25 4.25" }],
+    [
+      "path",
+      {
+        d: "M2.75 8.5H17.25L15.8 15.25C15.62 16 14.95 16.5 14.18 16.5H5.82C5.05 16.5 4.38 16 4.2 15.25L2.75 8.5Z",
+      },
+    ],
+    ["path", { d: "M8 11.5V13.75" }],
+    ["path", { d: "M12 11.5V13.75" }],
+  ],
+  export: [
+    [
+      "path",
+      {
+        d: "M3.75 12.75V15C3.75 15.83 4.42 16.5 5.25 16.5H14.75C15.58 16.5 16.25 15.83 16.25 15V12.75",
+      },
+    ],
+    ["path", { d: "M10 12.25V3.75" }],
+    ["path", { d: "M6.75 7L10 3.75L13.25 7" }],
+  ],
+  import: [
+    [
+      "path",
+      {
+        d: "M3.75 12.75V15C3.75 15.83 4.42 16.5 5.25 16.5H14.75C15.58 16.5 16.25 15.83 16.25 15V12.75",
+      },
+    ],
+    ["path", { d: "M10 3.75V12.25" }],
+    ["path", { d: "M6.75 9L10 12.25L13.25 9" }],
+  ],
+  moon: [
+    [
+      "path",
+      {
+        d: "M15.6 12.35A6.15 6.15 0 0 1 7.65 4.4A6.25 6.25 0 1 0 15.6 12.35Z",
+      },
+    ],
+  ],
+  sun: [
+    ["circle", { cx: "10", cy: "10", r: "3.25" }],
+    ["path", { d: "M10 2.75V4.25" }],
+    ["path", { d: "M10 15.75V17.25" }],
+    ["path", { d: "M2.75 10H4.25" }],
+    ["path", { d: "M15.75 10H17.25" }],
+    ["path", { d: "M4.87 4.87L5.93 5.93" }],
+    ["path", { d: "M14.07 14.07L15.13 15.13" }],
+    ["path", { d: "M15.13 4.87L14.07 5.93" }],
+    ["path", { d: "M5.93 14.07L4.87 15.13" }],
+  ],
+  lock: [
+    ["rect", { x: "4.25", y: "9", width: "11.5", height: "7.75", rx: "2" }],
+    ["path", { d: "M6.75 9V6.75A3.25 3.25 0 0 1 13.25 6.75V9" }],
+  ],
+  keyboard: [
+    ["rect", { x: "2.75", y: "5", width: "14.5", height: "10", rx: "2" }],
+    ["path", { d: "M5.75 8.25H6.25" }],
+    ["path", { d: "M9.75 8.25H10.25" }],
+    ["path", { d: "M13.75 8.25H14.25" }],
+    ["path", { d: "M7.25 11.75H12.75" }],
+  ],
+};
+
+export function createSidebarIcon(doc, name, { size = 16, className = "" } = {}) {
+  const shapes = SIDEBAR_ICON_SHAPES[name];
+  if (!shapes) {
+    throw new Error(`Unknown sidebar icon: ${name}`);
+  }
+  const mergedClass = className
+    ? `sidebar-icon sidebar-icon-${name} ${className}`
+    : `sidebar-icon sidebar-icon-${name}`;
+  return svgEl(
+    doc,
+    "svg",
+    {
+      className: mergedClass,
+      "data-icon": name,
+      viewBox: "0 0 20 20",
+      width: String(size),
+      height: String(size),
+      fill: "none",
+      "aria-hidden": "true",
+      focusable: "false",
+    },
+    shapes.map(([tag, attrs]) => svgEl(doc, tag, { ...STROKE_BASE, ...attrs }))
+  );
+}

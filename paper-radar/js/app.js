@@ -5,7 +5,7 @@ import {
   unlockVaultWithPassphrase,
 } from "./crypto.js";
 import { el } from "./dom.js";
-import { createBrandMark, createSidebarCollapseIcon } from "./icons.js";
+import { createBrandMark, createSidebarCollapseIcon, createSidebarIcon } from "./icons.js";
 import {
   animateElement,
   animateExit,
@@ -15,8 +15,10 @@ import {
   preloadMotionLibrary,
   runViewTransition,
   triggerBrandMorph,
+  triggerBrandTogglePulse,
 } from "./motion.js";
 import { refreshMermaidDiagrams } from "./renderers.js";
+import { createSidebarTooltipController } from "./sidebar_tooltip.js";
 import { createReaderStateStore } from "./state.js";
 import { createKeyboardShortcutController } from "./shortcuts.js";
 import { renderDailyFeedView } from "./views/daily.js";
@@ -34,6 +36,8 @@ import {
 import { renderPaperReportView } from "./views/paper.js";
 
 const DEFAULT_TOAST_DURATION_MS = 4200;
+const DEFAULT_BRAND_PULSE_DURATION_MS = 360;
+const DEFAULT_TOOLTIP_DELAY_MS = 110;
 
 async function defaultFetchVault() {
   const response = await fetch("./vault.enc", { cache: "no-store" });
@@ -71,6 +75,8 @@ export async function mountWorkbench({
   initialHash = "#/daily",
   onExportState = null,
   toastDurationMs = DEFAULT_TOAST_DURATION_MS,
+  brandPulseDurationMs = DEFAULT_BRAND_PULSE_DURATION_MS,
+  tooltipDelayMs = DEFAULT_TOOLTIP_DELAY_MS,
 } = {}) {
   if (!root) {
     throw new Error("mountWorkbench requires a target root element.");
@@ -119,6 +125,11 @@ export async function mountWorkbench({
     return doc?.defaultView || (typeof window !== "undefined" ? window : null);
   }
 
+  function isMobileViewport() {
+    const win = getHostWindow();
+    return typeof win?.innerWidth === "number" && win.innerWidth > 0 && win.innerWidth <= 900;
+  }
+
   function cancelPendingFocusRaf() {
     if (pendingFocusRafId === null) return;
     const cancelRaf = doc?.defaultView?.cancelAnimationFrame || globalThis.cancelAnimationFrame;
@@ -159,6 +170,16 @@ export async function mountWorkbench({
     activeTimers.clear();
     motionScope.cancelAll();
   }
+
+  const sidebarTooltipController = createSidebarTooltipController({
+    doc,
+    getWindow: getHostWindow,
+    getTooltipEl: () => unlockedShell?.sidebarTooltipEl || null,
+    getSidebarEl: () => unlockedShell?.sidebarEl || null,
+    isSidebarCollapsed: () => Boolean(stateStore.getState().sidebarCollapsed),
+    isMobileViewport,
+    delayMs: tooltipDelayMs,
+  });
 
   function cleanupActiveView() {
     const cleanups = activeViewCleanups;
@@ -362,16 +383,10 @@ export async function mountWorkbench({
   }
 
   function handleToggleTheme() {
-    const nextTheme = stateStore.toggleTheme();
+    stateStore.toggleTheme();
     runViewTransition(doc, () => {
       syncDocumentTheme();
-      const label = nextTheme === "light" ? "切换深色" : "切换浅色";
-      if (unlockedShell?.themeToggleBtn) {
-        unlockedShell.themeToggleBtn.textContent = label;
-      }
-      if (lockedShell?.themeToggleBtn) {
-        lockedShell.themeToggleBtn.textContent = label;
-      }
+      syncSidebarControlMetadata();
       if (activeViewRoot) {
         refreshMermaidDiagrams(doc, activeViewRoot);
       }
@@ -379,13 +394,24 @@ export async function mountWorkbench({
   }
 
   function handleToggleSidebar() {
-    stateStore.toggleSidebarCollapsed();
+    sidebarTooltipController.hide();
+    const collapsed = stateStore.toggleSidebarCollapsed();
     syncShellChrome({ animateNav: true });
+    if (unlockedShell?.brandMarkEl) {
+      motionScope.track(
+        triggerBrandTogglePulse(unlockedShell.brandMarkEl, {
+          collapsed,
+          durationMs: brandPulseDurationMs,
+          win: getHostWindow(),
+        })
+      );
+    }
   }
 
   function lockVault() {
     shortcutController.detach();
     clearPersistedVaultKey(storage);
+    sidebarTooltipController.hide();
     dismissToast({ immediate: true });
     cleanupActiveView();
     clearAllTimersAndAnimations();
@@ -635,31 +661,56 @@ export async function mountWorkbench({
     }
   }
 
+  function syncSidebarControlMetadata(currentState = stateStore.getState()) {
+    const themeLabel = currentState.theme === "light" ? "切换深色" : "切换浅色";
+    if (lockedShell?.themeToggleBtn) {
+      lockedShell.themeToggleBtn.textContent = themeLabel;
+    }
+    if (!unlockedShell) {
+      return;
+    }
+
+    const collapsed = Boolean(currentState.sidebarCollapsed);
+    const collapseLabel = collapsed ? "展开侧边栏" : "折叠侧边栏";
+    unlockedShell.collapseBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    unlockedShell.collapseBtn.setAttribute("aria-label", collapseLabel);
+    unlockedShell.collapseBtn.dataset.tooltipLabel = collapseLabel;
+
+    const basketCount = currentState.contrastBasketIds.length;
+    const basketLabel = `对比篮（${basketCount} 篇）`;
+    unlockedShell.basketBadgeEl.textContent = String(basketCount);
+    unlockedShell.basketBadgeEl.dataset.count = String(basketCount);
+    unlockedShell.basketCountBtn.dataset.count = String(basketCount);
+    unlockedShell.basketCountBtn.setAttribute("aria-label", basketLabel);
+    unlockedShell.basketCountBtn.dataset.tooltipLabel = basketLabel;
+    unlockedShell.basketCountBtn.classList.toggle("has-items", basketCount > 0);
+
+    unlockedShell.themeLabelEl.textContent = themeLabel;
+    unlockedShell.themeToggleBtn.setAttribute("aria-label", themeLabel);
+    unlockedShell.themeToggleBtn.dataset.tooltipLabel = themeLabel;
+
+    sidebarTooltipController.refresh();
+  }
+
   function syncShellChrome({ animateNav = true } = {}) {
     const currentState = stateStore.getState();
     syncDocumentTheme();
 
     if (!unlockedShell) {
-      if (lockedShell?.themeToggleBtn) {
-        lockedShell.themeToggleBtn.textContent =
-          currentState.theme === "light" ? "切换深色" : "切换浅色";
-      }
+      syncSidebarControlMetadata(currentState);
       return;
     }
 
     const collapsed = Boolean(currentState.sidebarCollapsed);
     unlockedShell.shellEl.classList.toggle("is-sidebar-collapsed", collapsed);
     unlockedShell.shellEl.dataset.sidebarCollapsed = String(collapsed);
-    unlockedShell.collapseBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
-    const collapseLabel = collapsed ? "展开侧边栏" : "折叠侧边栏";
-    unlockedShell.collapseBtn.setAttribute("aria-label", collapseLabel);
-    unlockedShell.collapseBtn.setAttribute("title", collapseLabel);
+    if (collapsed && !isMobileViewport()) {
+      unlockedShell.homeLink.setAttribute("tabindex", "-1");
+    } else {
+      unlockedShell.homeLink.removeAttribute("tabindex");
+    }
 
-    const basketCount = currentState.contrastBasketIds.length;
-    unlockedShell.basketCountBtn.textContent = `对比篮 ${basketCount}`;
-    unlockedShell.basketCountBtn.classList.toggle("has-items", basketCount > 0);
-    unlockedShell.themeToggleBtn.textContent =
-      currentState.theme === "light" ? "切换深色" : "切换浅色";
+    syncSidebarControlMetadata(currentState);
 
     const isDaily = route === "" || route === "#" || route.startsWith("#/daily");
     const isDeck = route.startsWith("#/deck");
@@ -703,7 +754,9 @@ export async function mountWorkbench({
         href: "#/daily",
         className: "masthead-home-link",
         dataset: { action: "go-home" },
+        tabindex: currentState.sidebarCollapsed && !isMobileViewport() ? "-1" : undefined,
         onMouseEnter: () => {
+          if (stateStore.getState().sidebarCollapsed && !isMobileViewport()) return;
           motionScope.track(triggerBrandMorph(brandMarkEl, { win: getHostWindow() }));
         },
         onClick: (evt) => {
@@ -723,10 +776,14 @@ export async function mountWorkbench({
       {
         type: "button",
         className: "btn sidebar-collapse-btn",
-        dataset: { action: "toggle-sidebar" },
+        dataset: {
+          action: "toggle-sidebar",
+          tooltipLabel: currentState.sidebarCollapsed ? "展开侧边栏" : "折叠侧边栏",
+          tooltipKbd: "[",
+          tooltipAlways: "true",
+        },
         "aria-expanded": currentState.sidebarCollapsed ? "false" : "true",
         "aria-label": currentState.sidebarCollapsed ? "展开侧边栏" : "折叠侧边栏",
-        title: currentState.sidebarCollapsed ? "展开侧边栏" : "折叠侧边栏",
         onClick: () => handleToggleSidebar(),
       },
       [createSidebarCollapseIcon(doc)]
@@ -737,7 +794,20 @@ export async function mountWorkbench({
         el(doc, "h1", { className: "masthead-title" }, [homeLink]),
         collapseBtn,
       ]),
-      el(doc, "p", { className: "masthead-subtitle", textContent: "私密学术晨读与创新脉络工作台" }),
+      el(
+        doc,
+        "div",
+        {
+          className: "masthead-subtitle-wrap",
+          dataset: { role: "masthead-subtitle-wrap" },
+        },
+        [
+          el(doc, "p", {
+            className: "masthead-subtitle",
+            textContent: "私密学术晨读与创新脉络工作台",
+          }),
+        ]
+      ),
     ]);
 
     const navIndicatorEl = el(doc, "span", {
@@ -746,52 +816,58 @@ export async function mountWorkbench({
       dataset: { role: "nav-indicator", visible: "false" },
     });
 
-    const dailyTab = el(doc, "a", {
+    const buildPrimaryNavTab = ({ href, action, shortLabel, label, icon }) =>
+      el(
+        doc,
+        "a",
+        {
+          href,
+          className: "view-tab",
+          "aria-label": label,
+          dataset: { action, shortLabel, tooltipLabel: label },
+          onClick: (evt) => {
+            evt.preventDefault();
+            navigateTo(href);
+          },
+        },
+        [
+          el(doc, "span", { className: "sidebar-item-icon", "aria-hidden": "true" }, [
+            createSidebarIcon(doc, icon),
+          ]),
+          el(doc, "span", { className: "sidebar-item-label", textContent: label }),
+        ]
+      );
+
+    const dailyTab = buildPrimaryNavTab({
       href: "#/daily",
-      className: "view-tab",
-      title: "晨读刊流",
-      dataset: { action: "nav-daily", shortLabel: "刊" },
-      textContent: "晨读刊流",
-      onClick: (evt) => {
-        evt.preventDefault();
-        navigateTo("#/daily");
-      },
+      action: "nav-daily",
+      shortLabel: "刊",
+      label: "晨读刊流",
+      icon: "daily",
     });
 
-    const deckTab = el(doc, "a", {
+    const deckTab = buildPrimaryNavTab({
       href: "#/deck",
-      className: "view-tab",
-      title: "文献速览墙",
-      dataset: { action: "nav-deck", shortLabel: "览" },
-      textContent: "文献速览墙",
-      onClick: (evt) => {
-        evt.preventDefault();
-        navigateTo("#/deck");
-      },
+      action: "nav-deck",
+      shortLabel: "览",
+      label: "文献速览墙",
+      icon: "deck",
     });
 
-    const innovationsTab = el(doc, "a", {
+    const innovationsTab = buildPrimaryNavTab({
       href: "#/innovations",
-      className: "view-tab",
-      title: "原子创新点检索",
-      dataset: { action: "nav-innovations", shortLabel: "点" },
-      textContent: "原子创新点检索",
-      onClick: (evt) => {
-        evt.preventDefault();
-        navigateTo("#/innovations");
-      },
+      action: "nav-innovations",
+      shortLabel: "点",
+      label: "原子创新点检索",
+      icon: "innovations",
     });
 
-    const insightsTab = el(doc, "a", {
+    const insightsTab = buildPrimaryNavTab({
       href: "#/insights",
-      className: "view-tab",
-      title: "规律洞察与对比",
-      dataset: { action: "nav-insights", shortLabel: "察" },
-      textContent: "规律洞察与对比",
-      onClick: (evt) => {
-        evt.preventDefault();
-        navigateTo("#/insights");
-      },
+      action: "nav-insights",
+      shortLabel: "察",
+      label: "规律洞察与对比",
+      icon: "insights",
     });
 
     const primaryNavEl = el(
@@ -823,21 +899,109 @@ export async function mountWorkbench({
       },
     });
 
-    const basketCountBtn = el(doc, "button", {
-      type: "button",
-      className: "btn btn-active-basket",
-      dataset: { role: "basket-count", action: "open-basket-synthesis" },
-      title: "一键展开对比篮文献的多篇横向对比表",
-      textContent: `对比篮 ${currentState.contrastBasketIds.length}`,
-      onClick: () => openSynthesisTable(stateStore.getState().contrastBasketIds),
+    const initialBasketCount = currentState.contrastBasketIds.length;
+    const basketBadgeEl = el(doc, "span", {
+      className: "sidebar-basket-badge",
+      dataset: { role: "basket-badge", count: String(initialBasketCount) },
+      textContent: String(initialBasketCount),
     });
 
-    const themeToggleBtn = el(doc, "button", {
-      type: "button",
-      className: "btn",
-      dataset: { action: "toggle-theme" },
-      textContent: currentState.theme === "light" ? "切换深色" : "切换浅色",
-      onClick: () => handleToggleTheme(),
+    const initialBasketLabel = `对比篮（${initialBasketCount} 篇）`;
+    const basketCountBtn = el(
+      doc,
+      "button",
+      {
+        type: "button",
+        className:
+          initialBasketCount > 0
+            ? "btn btn-active-basket sidebar-tool-btn has-items"
+            : "btn btn-active-basket sidebar-tool-btn",
+        "aria-label": initialBasketLabel,
+        dataset: {
+          role: "basket-count",
+          action: "open-basket-synthesis",
+          count: String(initialBasketCount),
+          tooltipLabel: initialBasketLabel,
+        },
+        onClick: () => openSynthesisTable(stateStore.getState().contrastBasketIds),
+      },
+      [
+        el(doc, "span", { className: "sidebar-item-icon", "aria-hidden": "true" }, [
+          createSidebarIcon(doc, "basket"),
+        ]),
+        el(doc, "span", { className: "sidebar-item-label", textContent: "对比篮 " }),
+        basketBadgeEl,
+      ]
+    );
+
+    const buildSidebarToolButton = ({ action, label, icon, onClick }) =>
+      el(
+        doc,
+        "button",
+        {
+          type: "button",
+          className: "btn sidebar-tool-btn",
+          "aria-label": label,
+          dataset: { action, tooltipLabel: label },
+          onClick,
+        },
+        [
+          el(doc, "span", { className: "sidebar-item-icon", "aria-hidden": "true" }, [
+            createSidebarIcon(doc, icon),
+          ]),
+          el(doc, "span", { className: "sidebar-item-label", textContent: label }),
+        ]
+      );
+
+    const exportBtn = buildSidebarToolButton({
+      action: "export-state",
+      label: "导出本地记录",
+      icon: "export",
+      onClick: () => handleExportState(),
+    });
+
+    const importBtn = buildSidebarToolButton({
+      action: "import-state",
+      label: "导入本地记录",
+      icon: "import",
+      onClick: () => fileInput.click(),
+    });
+
+    const initialThemeLabel = currentState.theme === "light" ? "切换深色" : "切换浅色";
+    const themeLabelEl = el(doc, "span", {
+      className: "sidebar-item-label",
+      textContent: initialThemeLabel,
+    });
+
+    const themeToggleBtn = el(
+      doc,
+      "button",
+      {
+        type: "button",
+        className: "btn sidebar-tool-btn sidebar-theme-btn",
+        "aria-label": initialThemeLabel,
+        dataset: { action: "toggle-theme", tooltipLabel: initialThemeLabel },
+        onClick: () => handleToggleTheme(),
+      },
+      [
+        el(
+          doc,
+          "span",
+          { className: "sidebar-item-icon sidebar-theme-icon-slot", "aria-hidden": "true" },
+          [
+            createSidebarIcon(doc, "moon", { className: "theme-icon-moon" }),
+            createSidebarIcon(doc, "sun", { className: "theme-icon-sun" }),
+          ]
+        ),
+        themeLabelEl,
+      ]
+    );
+
+    const lockBtn = buildSidebarToolButton({
+      action: "lock-vault",
+      label: "锁定工作台",
+      icon: "lock",
+      onClick: () => lockVault(),
     });
 
     const shortcutHelpBtn = el(
@@ -845,43 +1009,53 @@ export async function mountWorkbench({
       "button",
       {
         type: "button",
-        className: "btn sidebar-shortcut-btn",
-        dataset: { action: "toggle-shortcut-help" },
-        title: "查看键盘快捷键（?）",
+        className: "btn sidebar-tool-btn sidebar-shortcut-btn",
+        dataset: {
+          action: "toggle-shortcut-help",
+          tooltipLabel: "快捷键",
+          tooltipKbd: "?",
+        },
         "aria-label": "查看键盘快捷键",
         onClick: () => shortcutController.toggleHelpModal(),
       },
       [
-        el(doc, "span", { className: "sidebar-shortcut-label", textContent: "快捷键" }),
-        el(doc, "kbd", { className: "kbd-cap kbd-cap-subtle", textContent: "?" }),
+        el(doc, "span", { className: "sidebar-item-icon", "aria-hidden": "true" }, [
+          createSidebarIcon(doc, "keyboard"),
+        ]),
+        el(doc, "span", {
+          className: "sidebar-item-label sidebar-shortcut-label",
+          textContent: "快捷键",
+        }),
+        el(doc, "kbd", {
+          className: "kbd-cap kbd-cap-subtle sidebar-shortcut-kbd",
+          textContent: "?",
+        }),
       ]
     );
 
+    for (const trigger of [
+      collapseBtn,
+      dailyTab,
+      deckTab,
+      innovationsTab,
+      insightsTab,
+      basketCountBtn,
+      exportBtn,
+      importBtn,
+      themeToggleBtn,
+      lockBtn,
+      shortcutHelpBtn,
+    ]) {
+      sidebarTooltipController.bindTrigger(trigger);
+    }
+
     const controlsEl = el(doc, "div", { className: "masthead-controls" }, [
       basketCountBtn,
-      el(doc, "button", {
-        type: "button",
-        className: "btn",
-        dataset: { action: "export-state" },
-        textContent: "导出本地记录",
-        onClick: () => handleExportState(),
-      }),
-      el(doc, "button", {
-        type: "button",
-        className: "btn",
-        dataset: { action: "import-state" },
-        textContent: "导入本地记录",
-        onClick: () => fileInput.click(),
-      }),
+      exportBtn,
+      importBtn,
       fileInput,
       themeToggleBtn,
-      el(doc, "button", {
-        type: "button",
-        className: "btn",
-        dataset: { action: "lock-vault" },
-        textContent: "锁定工作台",
-        onClick: () => lockVault(),
-      }),
+      lockBtn,
       shortcutHelpBtn,
     ]);
 
@@ -894,10 +1068,19 @@ export async function mountWorkbench({
       },
       [masthead, primaryNavEl, controlsEl]
     );
+    sidebarEl.addEventListener("scroll", () => sidebarTooltipController.hide(), { passive: true });
 
     const mainContainerEl = el(doc, "div", {
       className: `app-main app-main-${routeKind()}`,
       dataset: { role: "main-container" },
+    });
+
+    const sidebarTooltipEl = el(doc, "div", {
+      id: "sidebar-floating-tooltip",
+      className: "sidebar-tooltip",
+      role: "tooltip",
+      "aria-hidden": "true",
+      dataset: { role: "sidebar-tooltip", visible: "false" },
     });
 
     const toastRegionEl = el(doc, "div", {
@@ -924,12 +1107,14 @@ export async function mountWorkbench({
           sidebarCollapsed: String(Boolean(currentState.sidebarCollapsed)),
         },
       },
-      [sidebarEl, mainContainerEl, toastRegionEl, overlayRegionEl]
+      [sidebarEl, mainContainerEl, sidebarTooltipEl, toastRegionEl, overlayRegionEl]
     );
 
     return {
       shellEl,
       sidebarEl,
+      sidebarTooltipEl,
+      homeLink,
       brandMarkEl,
       collapseBtn,
       primaryNavEl,
@@ -941,7 +1126,13 @@ export async function mountWorkbench({
         insights: insightsTab,
       },
       basketCountBtn,
+      basketBadgeEl,
+      exportBtn,
+      importBtn,
       themeToggleBtn,
+      themeLabelEl,
+      lockBtn,
+      shortcutHelpBtn,
       mainContainerEl,
       toastRegionEl,
       overlayRegionEl,
@@ -1261,6 +1452,7 @@ export async function mountWorkbench({
   };
 
   const onWindowResize = () => {
+    sidebarTooltipController.hide();
     if (unlockedShell) {
       syncShellChrome({ animateNav: false });
     }
@@ -1319,6 +1511,7 @@ export async function mountWorkbench({
     destroy() {
       destroyed = true;
       shortcutController.destroy();
+      sidebarTooltipController.destroy();
       dismissToast({ immediate: true });
       cleanupActiveView();
       clearAllTimersAndAnimations();
