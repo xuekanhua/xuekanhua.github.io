@@ -394,7 +394,6 @@ export function createKeyboardShortcutController({
 
     const rawKey = String(evt.key || "");
 
-    // Allow Escape to dismiss an open help overlay first before any other view action
     if (rawKey === "Escape" && isHelpModalOpen()) {
       evt.preventDefault?.();
       closeHelpModal();
@@ -413,7 +412,6 @@ export function createKeyboardShortcutController({
       return;
     }
 
-    // Suppress underlying view shortcuts while the help overlay is open
     if (isHelpModalOpen()) {
       return;
     }

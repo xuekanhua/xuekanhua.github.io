@@ -282,7 +282,6 @@ dd {
   max-width: min(1360px, 100%);
 }
 
-/* Locked state: no sidebar, quiet top bar, centered unlock */
 .workbench-shell.is-locked {
   display: block;
   max-width: 1120px;
@@ -2649,7 +2648,6 @@ html[data-theme="dark"] {
   --shadow-toast: 0 10px 30px rgba(0, 0, 0, 0.38), 0 2px 6px rgba(0, 0, 0, 0.24);
 }
 
-/* Organic inline SVG brand mark (~0.5s stroke & morph micro-feedback) */
 .brand-mark {
   display: inline-flex;
   align-items: center;
@@ -2902,7 +2900,6 @@ html[data-theme="dark"] {
   animation: duet-sidebar-brand-core-pulse var(--dur-slow) var(--ease-out-quart);
 }
 
-/* Persistent sidebar, spring nav indicator & focus collapse mode */
 .app-sidebar {
   view-transition-name: workbench-sidebar;
 }
@@ -3261,7 +3258,6 @@ html[data-theme="dark"] {
   }
 }
 
-/* Dual moon/sun theme icons with smooth cross-rotate */
 .app-sidebar .sidebar-theme-icon-slot .sidebar-icon {
   position: absolute;
   top: 50%;
@@ -3291,7 +3287,6 @@ html[data-theme="dark"] .app-sidebar .sidebar-theme-icon-slot .theme-icon-sun {
   transform: translate(-50%, -50%) rotate(0deg) scale(1);
 }
 
-/* Duet semantic controls, shimmer & micro-spaced monospace status badges */
 .btn {
   transition:
     background-color var(--dur-fast) var(--ease-out-quart),
@@ -3583,7 +3578,6 @@ html[data-theme="dark"] .sidebar-tooltip .sidebar-tooltip-kbd {
   font-size: 0.7rem;
 }
 
-/* Corner toast & overlay region */
 .toast-region {
   position: fixed;
   right: 1.35rem;
@@ -3682,7 +3676,6 @@ html[data-theme="dark"] .sidebar-tooltip .sidebar-tooltip-kbd {
   pointer-events: none;
 }
 
-/* Native View Transitions crossfade (GPU opacity-only) */
 @keyframes duet-vt-fade-out {
   from {
     opacity: 1;
@@ -3710,7 +3703,7 @@ html[data-theme="dark"] .sidebar-tooltip .sidebar-tooltip-kbd {
 }
 
 /* =========================================================================
-   Daily Morning Brief, Status Filter & In-Place Micro-Feedback (#21)
+   Daily Morning Brief, Status Filter & In-Place Micro-Feedback
    ========================================================================= */
 
 .daily-morning-brief {
@@ -3997,7 +3990,6 @@ html[data-theme="dark"] .sidebar-tooltip .sidebar-tooltip-kbd {
   justify-content: center;
 }
 
-/* In-place card settle & semantic micro-feedback (#21) */
 .paper-top-indicators {
   display: inline-flex;
   align-items: center;
@@ -4298,7 +4290,7 @@ html[data-theme="dark"] .sidebar-tooltip .sidebar-tooltip-kbd {
 }
 
 /* =========================================================================
-   Inline Rich Text (LaTeX Math & Inline Code) — Ticket #20
+   Inline Rich Text (LaTeX Math & Inline Code)
    ========================================================================= */
 
 :root,
@@ -4351,7 +4343,7 @@ html[data-theme="dark"] {
 }
 
 /* =========================================================================
-   Ticket #22: Paper Scroll Narrative, Drawer & Search/Matrix Transitions
+   Paper Scroll Narrative, Drawer & Search/Matrix Transitions
    ========================================================================= */
 
 .reader-progress-track {
@@ -4584,22 +4576,8 @@ html[data-theme="dark"] {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .sticky-paper-bar,
-  .reader-toc-link,
-  .reader-toc-dot,
-  .neighbors-drawer-shell,
-  .paper-inn-neighbors-host,
-  .workbench-neighbors-host,
-  .insights-drilldown-host,
-  [data-role="insights-drilldown-host"],
-  .matrix-cell-btn {
-    transition: none !important;
-  }
-}
-
 /* =========================================================================
-   Ticket #23: Quiet Keyboard Shortcuts, Focus Ring & Help Overlay
+   Keyboard Shortcuts, Focus Ring & Help Overlay
    ========================================================================= */
 
 :root,
@@ -4647,7 +4625,6 @@ html[data-theme="dark"] {
   border-color: var(--clay);
 }
 
-/* Sidebar subtle ? shortcut trigger */
 .app-sidebar .masthead-controls .sidebar-shortcut-btn {
   justify-content: flex-start;
   color: var(--ink-3);
@@ -4682,7 +4659,6 @@ html[data-theme="dark"] {
   }
 }
 
-/* Tactile mono keycaps */
 .kbd-cap {
   display: inline-flex;
   align-items: center;
@@ -4718,7 +4694,6 @@ html[data-theme="dark"] {
   margin: 0 0.1rem;
 }
 
-/* Minimalist Duet shortcut reference overlay */
 .shortcut-overlay {
   position: fixed;
   inset: 0;
@@ -4910,22 +4885,6 @@ html[data-theme="dark"] {
   .shortcut-groups-grid,
   .shortcut-group:last-child:nth-child(odd) .shortcut-list {
     grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .shortcut-overlay,
-  .shortcut-dialog,
-  .shortcut-close-btn,
-  .paper-sheet.is-kbd-focused,
-  .deck-card,
-  .deck-card.is-kbd-focused,
-  .deck-card-filter-chip,
-  .deck-filter-chip,
-  .deck-quick-toggle,
-  .deck-search-input {
-    transition: none !important;
-    animation: none !important;
   }
 }
 
@@ -5671,7 +5630,7 @@ html[data-theme="dark"] {
 }
 
 /* =========================================================================
-   Spec #41 / Ticket #42: Editorial Client-Side Pagination & Continuation Rail
+   Client-Side Pagination & Continuation Rail
    ========================================================================= */
 
 :root,
@@ -5971,7 +5930,6 @@ html[data-theme="dark"] .pagination-nav-btn:disabled {
   font-size: 0.8rem;
 }
 
-/* Recessed Segmented Pill Page-Size Selector */
 .pagination-size-control {
   display: inline-flex;
   align-items: center;
@@ -6105,7 +6063,6 @@ html[data-theme="dark"] .pagination-nav-btn:disabled {
   }
 }
 
-/* Insights Multi-Zone Pagination & Collapsible Synthesis Candidate Drawer (#45) */
 .synthesis-pagination-host {
   min-width: 0;
   max-width: 100%;

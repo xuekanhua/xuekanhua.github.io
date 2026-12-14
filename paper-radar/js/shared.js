@@ -2,6 +2,70 @@ import { el } from "./dom.js";
 import { animateElement, animateExit, animatePop } from "./motion.js";
 import { renderInlineRichText } from "./renderers.js";
 
+export const PRIMARY_WORKBENCH_VIEWS = Object.freeze([
+  Object.freeze({
+    kind: "daily",
+    route: "#/daily",
+    action: "nav-daily",
+    shortLabel: "刊",
+    label: "晨读刊流",
+    icon: "daily",
+    returnFullLabel: "返回晨读刊流",
+    returnCompactLabel: "返回晨读",
+    missingTargetName: "晨读刊流",
+  }),
+  Object.freeze({
+    kind: "deck",
+    route: "#/deck",
+    action: "nav-deck",
+    shortLabel: "览",
+    label: "文献速览墙",
+    icon: "deck",
+    returnFullLabel: "返回文献速览墙",
+    returnCompactLabel: "返回速览墙",
+    missingTargetName: "文献速览墙",
+  }),
+  Object.freeze({
+    kind: "innovations",
+    route: "#/innovations",
+    action: "nav-innovations",
+    shortLabel: "点",
+    label: "原子创新点检索",
+    icon: "innovations",
+    returnFullLabel: "返回原子创新点检索",
+    returnCompactLabel: "返回创新点",
+    missingTargetName: "原子创新点检索",
+  }),
+  Object.freeze({
+    kind: "insights",
+    route: "#/insights",
+    action: "nav-insights",
+    shortLabel: "察",
+    label: "规律洞察与对比",
+    icon: "insights",
+    returnFullLabel: "返回规律洞察与对比",
+    returnCompactLabel: "返回洞察",
+    missingTargetName: "规律洞察与对比",
+  }),
+]);
+
+export const PRIMARY_WORKBENCH_VIEW_BY_KIND = Object.freeze(
+  Object.fromEntries(PRIMARY_WORKBENCH_VIEWS.map((view) => [view.kind, view]))
+);
+
+export function resolvePrimaryViewByRoute(hashRoute) {
+  const normalized = String(hashRoute || "");
+  if (normalized === "" || normalized === "#") {
+    return PRIMARY_WORKBENCH_VIEW_BY_KIND.daily;
+  }
+  for (const view of PRIMARY_WORKBENCH_VIEWS) {
+    if (normalized.startsWith(view.route)) {
+      return view;
+    }
+  }
+  return null;
+}
+
 export const HIGH_DELTA_VERDICTS = ["mechanism-first", "cross-domain-transfer"];
 
 export const VERDICT_PRIORITY = [

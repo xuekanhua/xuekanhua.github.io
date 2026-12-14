@@ -39,17 +39,13 @@ export function createMotionScope() {
       handles.delete(handle);
       try {
         handle.cancel?.();
-      } catch {
-        // Ignore cancellation errors on detached nodes
-      }
+      } catch {}
     },
     cancelAll() {
       for (const handle of Array.from(handles)) {
         try {
           handle.cancel();
-        } catch {
-          // Ignore cancellation errors on detached nodes
-        }
+        } catch {}
       }
       handles.clear();
     },
@@ -64,9 +60,7 @@ export function prefersReducedMotion(win = globalThis.window) {
     if (win && typeof win.matchMedia === "function") {
       return Boolean(win.matchMedia("(prefers-reduced-motion: reduce)")?.matches);
     }
-  } catch {
-    // Ignore restricted matchMedia environments
-  }
+  } catch {}
   return false;
 }
 
@@ -213,9 +207,7 @@ export function animateElement(
           try {
             controls?.stop?.();
             controls?.cancel?.();
-          } catch {
-            // Ignore cancellation errors on detached nodes
-          }
+          } catch {}
         },
       };
     } catch {
@@ -236,9 +228,7 @@ export function animateElement(
         cancel() {
           try {
             anim?.cancel?.();
-          } catch {
-            // Ignore cancellation errors
-          }
+          } catch {}
         },
       };
     } catch {
@@ -432,15 +422,11 @@ export function bindScrollProgress(
               stopScroll?.cancel?.();
               stopScroll?.stop?.();
             }
-          } catch {
-            // Ignore scroll stop errors on teardown
-          }
+          } catch {}
           try {
             animControls?.stop?.();
             animControls?.cancel?.();
-          } catch {
-            // Ignore animation stop errors on teardown
-          }
+          } catch {}
         },
       };
     } catch {
@@ -501,9 +487,7 @@ export function moveSpringIndicator(
     activeIndicatorAnimations.delete(indicatorEl);
     try {
       existingHandle.cancel?.();
-    } catch {
-      // Ignore cancellation errors on detached nodes
-    }
+    } catch {}
   }
 
   if (!targetEl) {

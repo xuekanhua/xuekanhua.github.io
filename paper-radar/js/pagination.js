@@ -149,9 +149,7 @@ export function scrollContainerToTop(targetEl, { win = globalThis.window } = {})
       behavior: prefersReducedMotion(win) ? "auto" : "smooth",
       block: "start",
     });
-  } catch {
-    // Ignore scroll errors in headless or detached contexts
-  }
+  } catch {}
 }
 
 function buildSegmentedSizeControl({
@@ -343,7 +341,6 @@ export function renderPaginationBar({
     );
   }
 
-  // Bottom full bar (3-zone layout)
   const rangeEl = el(doc, "p", {
     className: "pagination-range",
     dataset: { role: "pagination-range" },

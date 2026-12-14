@@ -13,33 +13,11 @@ import {
   getPaperTriageState,
   normalizeAllInnovations,
   normalizeTargetKey,
+  PRIMARY_WORKBENCH_VIEW_BY_KIND,
   renderPublicationTierGroup,
   syncPaperTriageButtons,
   verdictSealClass,
 } from "../shared.js";
-
-const RETURN_ORIGIN_META = Object.freeze({
-  daily: Object.freeze({
-    fullLabel: "返回晨读刊流",
-    compactLabel: "返回晨读",
-    missingTargetName: "晨读刊流",
-  }),
-  deck: Object.freeze({
-    fullLabel: "返回文献速览墙",
-    compactLabel: "返回速览墙",
-    missingTargetName: "文献速览墙",
-  }),
-  innovations: Object.freeze({
-    fullLabel: "返回原子创新点检索",
-    compactLabel: "返回创新点",
-    missingTargetName: "原子创新点检索",
-  }),
-  insights: Object.freeze({
-    fullLabel: "返回规律洞察与对比",
-    compactLabel: "返回洞察",
-    missingTargetName: "规律洞察与对比",
-  }),
-});
 
 function resolvePaperWindow(doc) {
   return doc?.defaultView || (typeof window !== "undefined" ? window : null);
@@ -55,15 +33,11 @@ export function renderPaperReportView({
   registerCleanup = null,
   registerStateSync = null,
 }) {
-  const normalizedReturnOrigin = Object.prototype.hasOwnProperty.call(
-    RETURN_ORIGIN_META,
-    returnOrigin
-  )
-    ? returnOrigin
-    : "daily";
-  const returnMeta = RETURN_ORIGIN_META[normalizedReturnOrigin];
-  const backFullLabel = returnMeta.fullLabel;
-  const backCompactLabel = returnMeta.compactLabel;
+  const returnMeta =
+    PRIMARY_WORKBENCH_VIEW_BY_KIND[returnOrigin] || PRIMARY_WORKBENCH_VIEW_BY_KIND.daily;
+  const normalizedReturnOrigin = returnMeta.kind;
+  const backFullLabel = returnMeta.returnFullLabel;
+  const backCompactLabel = returnMeta.returnCompactLabel;
   const handleBack = () => {
     if (typeof actions?.onBackFromPaper === "function") {
       actions.onBackFromPaper();
@@ -123,7 +97,6 @@ export function renderPaperReportView({
   const win = resolvePaperWindow(doc);
   const motionScope = createMotionScope();
 
-  // Top reading progress hairline (GPU scaleX)
   const progressBar = el(doc, "div", {
     className: "reader-progress-bar",
     dataset: { role: "reading-progress-bar", progress: "0" },
@@ -194,7 +167,6 @@ export function renderPaperReportView({
     return true;
   });
 
-  // Top utility bar
   const topToolbarRight = [mainTriage.readBtn, mainTriage.starBtn, mainTriage.basketBtn];
 
   if (paper.source_issue_url) {
@@ -221,7 +193,6 @@ export function renderPaperReportView({
     el(doc, "div", { className: "reader-utility-actions" }, topToolbarRight),
   ]);
 
-  // Sticky contextual header bar (appears once main paper hero scrolls out of viewport)
   const stickyPaperBar = el(
     doc,
     "div",
@@ -261,7 +232,6 @@ export function renderPaperReportView({
 
   const stickyBarAnchor = el(doc, "div", { className: "sticky-paper-bar-anchor" }, [stickyPaperBar]);
 
-  // Sticky right section coordinate & lineage index rail
   const tocSpecs = [
     { id: "snapshot", href: "#sec-snapshot", label: "1. 晨读快照卡" },
     { id: "lineage", href: "#sec-lineage", label: "2. 痛点溯源与构思跳板" },
@@ -342,7 +312,6 @@ export function renderPaperReportView({
     railChildren
   );
 
-  // Section 1: 晨读快照卡
   const domainBadges = (paper.domains || []).map((domainId) =>
     el(doc, "span", {
       className: "domain-badge",
@@ -480,7 +449,6 @@ export function renderPaperReportView({
     ]
   );
 
-  // Section 2: 痛点溯源与构思跳板 (Prior-Target Attack & Reverse Lineage Ledger + Narrative + Reading Focus Q&A)
   const priorTargetRows = (paper.prior_targets || []).map((target) => {
     const key = normalizeTargetKey(target);
     const peers = peersByTargetKey.get(key) || [];
@@ -579,7 +547,6 @@ export function renderPaperReportView({
     ]
   );
 
-  // Section 3: 原子创新点卡片组 (2-4 independent triad entries + expandable precomputed Top-5 similar innovations)
   const allLibraryInnovations = normalizeAllInnovations(payload);
   const neighborsByInnovationId = new Map(
     allLibraryInnovations.map((item) => [item.innovation_id, item.similar_innovations || []])
@@ -703,7 +670,6 @@ export function renderPaperReportView({
     ]
   );
 
-  // Section 4: 方法主干与核心公式 (Strictly: Mermaid diagram FIRST -> Feynman intuition SECOND -> Core formulas & plain symbol meanings THIRD)
   const backbone = paper.method_backbone || {};
   const formulaBlocks = (backbone.core_formulas || []).map((formula, idx) => {
     const symbolItems = (formula.symbol_explanations || []).map((sym) =>
@@ -766,7 +732,6 @@ export function renderPaperReportView({
     ]
   );
 
-  // Section 5: 关键实验与消融证据 (Mandatory original Table/Figure/Page provenance)
   const evidenceRows = (paper.evidence_items || []).map((item) =>
     el(doc, "li", { className: "evidence-row", dataset: { role: "evidence-item" } }, [
       el(doc, "p", { className: "evidence-claim" }, renderInlineRichText(doc, item.claim || "")),
@@ -792,7 +757,6 @@ export function renderPaperReportView({
     ]
   );
 
-  // Section 6: 审稿挑刺与可借用灵感 + 永久灵感批注
   const critique = paper.critique_and_transfer || {};
   const renderCritiqueGroup = (heading, items) => {
     if (!Array.isArray(items) || items.length === 0) return null;
@@ -1048,9 +1012,7 @@ export function renderPaperReportView({
     for (const observer of observers) {
       try {
         observer.disconnect();
-      } catch {
-        // Ignore observer disconnect errors during teardown
-      }
+      } catch {}
     }
     observers.length = 0;
     if (scrollTarget && typeof scrollTarget.removeEventListener === "function") {

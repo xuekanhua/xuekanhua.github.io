@@ -18,6 +18,11 @@ import {
   triggerBrandTogglePulse,
 } from "./motion.js";
 import { refreshMermaidDiagrams } from "./renderers.js";
+import {
+  PRIMARY_WORKBENCH_VIEW_BY_KIND,
+  PRIMARY_WORKBENCH_VIEWS,
+  resolvePrimaryViewByRoute,
+} from "./shared.js";
 import { createSidebarTooltipController } from "./sidebar_tooltip.js";
 import { createReaderStateStore } from "./state.js";
 import { createKeyboardShortcutController } from "./shortcuts.js";
@@ -40,20 +45,6 @@ const DEFAULT_TOAST_DURATION_MS = 4200;
 const DEFAULT_BRAND_PULSE_DURATION_MS = 360;
 const DEFAULT_TOOLTIP_DELAY_MS = 110;
 const DEFAULT_SEARCH_DEBOUNCE_MS = 150;
-
-const PAPER_RETURN_ROUTE_BY_KIND = Object.freeze({
-  daily: "#/daily",
-  deck: "#/deck",
-  innovations: "#/innovations",
-  insights: "#/insights",
-});
-
-const PAPER_RETURN_ORIGIN_BY_ROUTE = Object.freeze({
-  "#/daily": "daily",
-  "#/deck": "deck",
-  "#/innovations": "innovations",
-  "#/insights": "insights",
-});
 
 async function defaultFetchVault() {
   const response = await fetch("./vault.enc", { cache: "no-store" });
@@ -155,9 +146,7 @@ export async function mountWorkbench({
     if (typeof cancelRaf === "function") {
       try {
         cancelRaf(pendingFocusRafId);
-      } catch {
-        // Ignore cancellation errors during teardown
-      }
+      } catch {}
     }
     pendingFocusRafId = null;
   }
@@ -210,9 +199,7 @@ export async function mountWorkbench({
     for (const fn of cleanups) {
       try {
         fn();
-      } catch {
-        // Keep teardown resilient across view cleanups
-      }
+      } catch {}
     }
   }
 
@@ -255,11 +242,8 @@ export async function mountWorkbench({
   }
 
   function routeKind() {
-    if (route.startsWith("#/deck")) return "deck";
-    if (route.startsWith("#/insights")) return "insights";
-    if (route.startsWith("#/innovations")) return "innovations";
     if (route.startsWith("#/paper/")) return "paper";
-    return "daily";
+    return resolvePrimaryViewByRoute(route)?.kind || "daily";
   }
 
   function getValidBasketPaperIds() {
@@ -673,7 +657,7 @@ export async function mountWorkbench({
         payload: decryptedPayload,
         paperId,
         readerState: stateStore.getState(),
-        returnOrigin: PAPER_RETURN_ORIGIN_BY_ROUTE[paperReturnRoute] || "daily",
+        returnOrigin: resolvePrimaryViewByRoute(paperReturnRoute)?.kind || "daily",
         actions: sharedActions,
         ...shellHooks,
       });
@@ -721,9 +705,7 @@ export async function mountWorkbench({
     for (const onMount of mountHooks || []) {
       try {
         onMount();
-      } catch {
-        // Keep view mount resilient across animation/browser edge cases
-      }
+      } catch {}
     }
   }
 
@@ -778,20 +760,12 @@ export async function mountWorkbench({
 
     syncSidebarControlMetadata(currentState);
 
-    const isDaily = route === "" || route === "#" || route.startsWith("#/daily");
-    const isDeck = route.startsWith("#/deck");
-    const isInnovations = route.startsWith("#/innovations");
-    const isInsights = route.startsWith("#/insights");
-
-    const tabEntries = [
-      [unlockedShell.navTabs.daily, isDaily],
-      [unlockedShell.navTabs.deck, isDeck],
-      [unlockedShell.navTabs.innovations, isInnovations],
-      [unlockedShell.navTabs.insights, isInsights],
-    ];
+    const activePrimaryKind = resolvePrimaryViewByRoute(route)?.kind || null;
 
     let activeTab = null;
-    for (const [tabEl, active] of tabEntries) {
+    for (const view of PRIMARY_WORKBENCH_VIEWS) {
+      const tabEl = unlockedShell.navTabs[view.kind];
+      const active = activePrimaryKind === view.kind;
       tabEl.classList.toggle("is-active", active);
       if (active) {
         tabEl.setAttribute("aria-current", "page");
@@ -904,37 +878,19 @@ export async function mountWorkbench({
         ]
       );
 
-    const dailyTab = buildPrimaryNavTab({
-      href: "#/daily",
-      action: "nav-daily",
-      shortLabel: "刊",
-      label: "晨读刊流",
-      icon: "daily",
-    });
-
-    const deckTab = buildPrimaryNavTab({
-      href: "#/deck",
-      action: "nav-deck",
-      shortLabel: "览",
-      label: "文献速览墙",
-      icon: "deck",
-    });
-
-    const innovationsTab = buildPrimaryNavTab({
-      href: "#/innovations",
-      action: "nav-innovations",
-      shortLabel: "点",
-      label: "原子创新点检索",
-      icon: "innovations",
-    });
-
-    const insightsTab = buildPrimaryNavTab({
-      href: "#/insights",
-      action: "nav-insights",
-      shortLabel: "察",
-      label: "规律洞察与对比",
-      icon: "insights",
-    });
+    const navTabs = {};
+    const primaryNavTabEls = [];
+    for (const view of PRIMARY_WORKBENCH_VIEWS) {
+      const tabEl = buildPrimaryNavTab({
+        href: view.route,
+        action: view.action,
+        shortLabel: view.shortLabel,
+        label: view.label,
+        icon: view.icon,
+      });
+      navTabs[view.kind] = tabEl;
+      primaryNavTabEls.push(tabEl);
+    }
 
     const primaryNavEl = el(
       doc,
@@ -944,7 +900,7 @@ export async function mountWorkbench({
         "aria-label": "核心工作台视图切换",
         dataset: { role: "primary-nav" },
       },
-      [navIndicatorEl, dailyTab, deckTab, innovationsTab, insightsTab]
+      [navIndicatorEl, ...primaryNavTabEls]
     );
 
     const fileInput = el(doc, "input", {
@@ -1101,10 +1057,7 @@ export async function mountWorkbench({
 
     for (const trigger of [
       collapseBtn,
-      dailyTab,
-      deckTab,
-      innovationsTab,
-      insightsTab,
+      ...primaryNavTabEls,
       basketCountBtn,
       exportBtn,
       importBtn,
@@ -1185,12 +1138,7 @@ export async function mountWorkbench({
       collapseBtn,
       primaryNavEl,
       navIndicatorEl,
-      navTabs: {
-        daily: dailyTab,
-        deck: deckTab,
-        innovations: innovationsTab,
-        insights: insightsTab,
-      },
+      navTabs,
       basketCountBtn,
       basketBadgeEl,
       exportBtn,
@@ -1446,7 +1394,7 @@ export async function mountWorkbench({
     route = nextHash || "#/daily";
     const nextKind = routeKind();
     if (nextKind === "paper" && previousKind !== "paper") {
-      paperReturnRoute = PAPER_RETURN_ROUTE_BY_KIND[previousKind] || "#/daily";
+      paperReturnRoute = PRIMARY_WORKBENCH_VIEW_BY_KIND[previousKind]?.route || "#/daily";
     }
     const pathChanged = route.split("?")[0] !== previousPath;
     hydrateInnovationFiltersFromRoute(route);

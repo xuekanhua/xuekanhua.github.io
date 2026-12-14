@@ -136,7 +136,6 @@ function buildMathTokens(doc, rawLatex) {
       continue;
     }
 
-    // Read base token
     let baseText = ch;
     let nextIdx = idx + 1;
     if (ch === "{") {
@@ -157,7 +156,6 @@ function buildMathTokens(doc, rawLatex) {
         : "mi";
     let node = el(doc, baseTag, { textContent: baseText });
 
-    // Attach optional subscript / superscript
     if (readable[nextIdx] === "_" || readable[nextIdx] === "^") {
       const op1 = readable[nextIdx];
       const arg1 = readGroup(nextIdx + 1);
@@ -308,7 +306,6 @@ export function parseInlineRichText(text) {
       continue;
     }
 
-    // 2. Escaped dollar sign \$ renders as literal $
     if (ch === "\\" && raw[idx + 1] === "$") {
       textBuf += "$";
       idx += 2;

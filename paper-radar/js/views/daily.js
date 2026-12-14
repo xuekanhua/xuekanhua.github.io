@@ -20,6 +20,7 @@ import {
 import { renderInlineRichText } from "../renderers.js";
 import {
   buildPublicationTierNameMap,
+  createDebouncedTask,
   formatStars,
   renderPublicationTierGroup,
   syncCardTriageControls,
@@ -331,7 +332,6 @@ export function renderDailyFeedView({
   let lastPaginationSignature = null;
   let pageTransitionHandle = null;
   let highlightedCardEl = null;
-  let jumpHighlightTimer = null;
   const mountedPaperIds = new Set();
   const motionScope = createMotionScope();
 
@@ -339,16 +339,19 @@ export function renderDailyFeedView({
     return doc?.defaultView || (typeof window !== "undefined" ? window : null);
   }
 
-  function clearJumpHighlight() {
-    if (jumpHighlightTimer) {
-      clearTimeout(jumpHighlightTimer);
-      jumpHighlightTimer = null;
-    }
+  function removeJumpHighlightAttributes() {
     if (highlightedCardEl) {
       highlightedCardEl.classList.remove("is-jump-highlighted");
       highlightedCardEl.removeAttribute("data-jump-highlighted");
       highlightedCardEl = null;
     }
+  }
+
+  const jumpHighlightClearTask = createDebouncedTask(removeJumpHighlightAttributes, 2200);
+
+  function clearJumpHighlight() {
+    jumpHighlightClearTask.cancel();
+    removeJumpHighlightAttributes();
   }
 
   function highlightCard(cardEl) {
@@ -357,13 +360,7 @@ export function renderDailyFeedView({
     highlightedCardEl = cardEl;
     cardEl.classList.add("is-jump-highlighted");
     cardEl.dataset.jumpHighlighted = "true";
-    jumpHighlightTimer = setTimeout(() => {
-      jumpHighlightTimer = null;
-      if (highlightedCardEl === cardEl) {
-        clearJumpHighlight();
-      }
-    }, 2200);
-    jumpHighlightTimer?.unref?.();
+    jumpHighlightClearTask.schedule();
   }
 
   registerCleanup?.(() => {
@@ -387,7 +384,6 @@ export function renderDailyFeedView({
     return entry;
   }
 
-  // Morning Brief elements
   const issueBadgeEl = el(doc, "span", {
     className: "brief-issue-badge",
     dataset: { role: "brief-issue-date", date: latestDate || "" },
@@ -478,7 +474,6 @@ export function renderDailyFeedView({
         ]
       : [];
 
-  // Status filter segmented bar
   const statusButtons = new Map();
   const statusCountEls = new Map();
   const statusFilterBar = el(
@@ -556,7 +551,6 @@ export function renderDailyFeedView({
     ]
   );
 
-  // Domain filter tray + live synthesis shortcuts
   const basketSynthesisBtn = el(doc, "button", {
     type: "button",
     className: "btn",
@@ -857,9 +851,7 @@ export function renderDailyFeedView({
             behavior: prefersReducedMotion(getHostWindow()) ? "auto" : "smooth",
             block: "center",
           });
-        } catch {
-          // Ignore scroll errors in headless environments
-        }
+        } catch {}
       }
       return;
     }
@@ -1020,14 +1012,12 @@ export function renderDailyFeedView({
     },
   });
 
-  // Initial sync (builds ONLY the current page's cards lazily inside reconcileStream)
   syncMorningBriefProgress();
   syncDomainPillsUi();
   syncStatusFilterUi();
   syncSynthesisButtons();
   reconcileStream();
 
-  // In-place state synchronization hook registered with stable shell
   registerStateSync?.((nextState, { changeType = "bulk", paperId = "" } = {}) => {
     currentReaderState = nextState || {};
 

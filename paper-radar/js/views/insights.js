@@ -318,7 +318,6 @@ function computeScopedInsights({
       return a.target_id.localeCompare(b.target_id);
     });
 
-  // Rising bottlenecks within scoped innovations
   const refMs =
     parseIsoDayMs(referenceDate) ??
     Math.max(
@@ -593,7 +592,6 @@ export function renderInsightsView({
   let currentSynthesisPagination = null;
   let modeSynthesisTabBtnEl = null;
 
-  // Pre-build lightweight searchable text per paper for instant candidate filtering
   const candidateSearchCorpusById = new Map(
     allPapers.map((paper) => {
       const domainLabels = (paper.domains || []).map((dId) => domainNameById.get(dId) || dId);
@@ -612,7 +610,6 @@ export function renderInsightsView({
     })
   );
 
-  // O(1) tracked references for matrix cells and currently mounted board items
   const matrixCellByKey = new Map();
   const targetItemById = new Map();
   const risingItemById = new Map();
@@ -2686,7 +2683,6 @@ export function renderInsightsView({
         ),
       ]);
 
-      // Lazy per-page row rendering: ONLY current page's rows execute renderInlineRichText & KaTeX!
       const tbody = el(
         doc,
         "tbody",
