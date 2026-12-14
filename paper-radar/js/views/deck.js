@@ -28,6 +28,7 @@ import {
   hasOpenSourceCode,
   matchesAxisSelection,
   matchesSearchTokens,
+  resolvePaperHref,
   normalizeStars,
   publicationTierBadgeClass,
   publicationTierRankClass,
@@ -269,7 +270,7 @@ function buildDeckCardEntry({ doc, paper, meta, lookups, actions, onCardFilter }
     ? lookups.verdictNameById.get(highestVerdictId) || highestVerdictId
     : "";
   const metaText = formatConciseAffiliation(paper.authors_affiliation, paper.year);
-  const paperHref = `#/paper/${encodeURIComponent(paper.paper_id)}`;
+  const paperHref = resolvePaperHref(actions, paper.paper_id);
   const normalizedStars = normalizeStars(paper.recommendation_stars);
 
   const topLeftItems = [];

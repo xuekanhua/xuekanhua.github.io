@@ -187,6 +187,8 @@ export function createKeyboardShortcutController({
   getListCards,
   getCurrentPaperId,
   getOverlayHost,
+  isBranchMenuOpen = null,
+  closeBranchMenu = null,
   actions,
 }) {
   const resolveCardList = () => Array.from((getListCards || getDailyCards)?.() || []);
@@ -397,6 +399,12 @@ export function createKeyboardShortcutController({
     if (rawKey === "Escape" && isHelpModalOpen()) {
       evt.preventDefault?.();
       closeHelpModal();
+      return;
+    }
+
+    if (rawKey === "Escape" && isBranchMenuOpen?.()) {
+      evt.preventDefault?.();
+      closeBranchMenu?.();
       return;
     }
 

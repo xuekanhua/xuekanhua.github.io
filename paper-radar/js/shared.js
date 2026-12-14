@@ -49,21 +49,103 @@ export const PRIMARY_WORKBENCH_VIEWS = Object.freeze([
   }),
 ]);
 
+export const MAIN_BRANCH_SLUG = "main";
+
 export const PRIMARY_WORKBENCH_VIEW_BY_KIND = Object.freeze(
   Object.fromEntries(PRIMARY_WORKBENCH_VIEWS.map((view) => [view.kind, view]))
 );
 
-export function resolvePrimaryViewByRoute(hashRoute) {
-  const normalized = String(hashRoute || "");
-  if (normalized === "" || normalized === "#") {
-    return PRIMARY_WORKBENCH_VIEW_BY_KIND.daily;
+function safeDecodeSegment(raw) {
+  try {
+    return decodeURIComponent(String(raw || ""));
+  } catch {
+    return String(raw || "");
   }
-  for (const view of PRIMARY_WORKBENCH_VIEWS) {
-    if (normalized.startsWith(view.route)) {
-      return view;
+}
+
+export function parseWorkbenchRoute(hashRoute) {
+  const raw = String(hashRoute || "").trim();
+  const qIndex = raw.indexOf("?");
+  const hashPathPart = qIndex >= 0 ? raw.slice(0, qIndex) : raw;
+  const query = qIndex >= 0 ? raw.slice(qIndex + 1) : "";
+
+  let cleaned = hashPathPart.replace(/^#/, "").replace(/^\/+/, "");
+  let branch = MAIN_BRANCH_SLUG;
+  let explicitBranch = false;
+
+  if (cleaned === "b" || cleaned.startsWith("b/")) {
+    const rest = cleaned.slice(2);
+    const slashIdx = rest.indexOf("/");
+    const rawSlug = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+    const decodedSlug = safeDecodeSegment(rawSlug).trim();
+    if (decodedSlug) {
+      branch = decodedSlug;
+      explicitBranch = true;
     }
+    cleaned = slashIdx >= 0 ? rest.slice(slashIdx + 1).replace(/^\/+/, "") : "";
   }
-  return null;
+
+  let kind = "daily";
+  let paperId = "";
+  let recognized = true;
+
+  if (cleaned === "") {
+    kind = "daily";
+  } else if (Object.hasOwn(PRIMARY_WORKBENCH_VIEW_BY_KIND, cleaned)) {
+    kind = PRIMARY_WORKBENCH_VIEW_BY_KIND[cleaned].kind;
+  } else if (cleaned.startsWith("paper/")) {
+    kind = "paper";
+    paperId = safeDecodeSegment(cleaned.slice("paper/".length)).trim();
+  } else {
+    kind = "daily";
+    recognized = false;
+  }
+
+  return {
+    branch,
+    kind,
+    paperId,
+    query,
+    explicitBranch,
+    recognized,
+  };
+}
+
+export function formatWorkbenchRoute({
+  branch = MAIN_BRANCH_SLUG,
+  kind = "daily",
+  paperId = "",
+  query = "",
+} = {}) {
+  const normalizedBranch = String(branch || "").trim() || MAIN_BRANCH_SLUG;
+  const safeKind = kind === "paper" ? "paper" : PRIMARY_WORKBENCH_VIEW_BY_KIND[kind] ? kind : "daily";
+  const suffix =
+    safeKind === "paper" ? `paper/${encodeURIComponent(String(paperId || ""))}` : safeKind;
+  const trimmedQuery = String(query || "").replace(/^\?/, "").trim();
+  const querySuffix = trimmedQuery ? `?${trimmedQuery}` : "";
+
+  if (normalizedBranch === MAIN_BRANCH_SLUG) {
+    return `#/${suffix}${querySuffix}`;
+  }
+  return `#b/${encodeURIComponent(normalizedBranch)}/${suffix}${querySuffix}`;
+}
+
+export function resolvePaperHref(actionsOrFormatter, paperId) {
+  const formatter =
+    typeof actionsOrFormatter === "function"
+      ? actionsOrFormatter
+      : typeof actionsOrFormatter?.formatPaperHref === "function"
+        ? actionsOrFormatter.formatPaperHref
+        : null;
+  return formatter ? formatter(paperId) : `#/paper/${encodeURIComponent(paperId)}`;
+}
+
+export function resolvePrimaryViewByRoute(hashRoute) {
+  const parsed = parseWorkbenchRoute(hashRoute);
+  if (!parsed.recognized || parsed.kind === "paper") {
+    return null;
+  }
+  return PRIMARY_WORKBENCH_VIEW_BY_KIND[parsed.kind] || null;
 }
 
 export const HIGH_DELTA_VERDICTS = ["mechanism-first", "cross-domain-transfer"];
@@ -600,6 +682,7 @@ export function renderSimilarNeighborsPanel({
   verdictNameById,
   renderPrimaryAction,
   onOpenPaper,
+  formatPaperHref = null,
 }) {
   if (!Array.isArray(neighbors) || neighbors.length === 0) {
     return el(
@@ -621,7 +704,7 @@ export function renderSimilarNeighborsPanel({
   const items = neighbors.map((neighbor, idx) => {
     const nVerdictId = neighbor.substantive_delta_verdict || "";
     const nVerdictLabel = verdictNameById.get(nVerdictId) || nVerdictId || "未标注判别";
-    const paperHref = `#/paper/${encodeURIComponent(neighbor.paper_id)}`;
+    const paperHref = resolvePaperHref(formatPaperHref, neighbor.paper_id);
     const primaryActionEl =
       typeof renderPrimaryAction === "function" ? renderPrimaryAction(neighbor) : null;
 
@@ -719,6 +802,7 @@ export function createNeighborsDrawerControl({
   initialOpen = false,
   renderPrimaryAction,
   onOpenPaper,
+  formatPaperHref = null,
   onToggle = null,
 }) {
   let isOpen = Boolean(initialOpen);
@@ -731,6 +815,7 @@ export function createNeighborsDrawerControl({
       verdictNameById,
       renderPrimaryAction,
       onOpenPaper,
+      formatPaperHref,
     });
 
   const drawerInner = el(

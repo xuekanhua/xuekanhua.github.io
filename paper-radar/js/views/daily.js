@@ -23,6 +23,7 @@ import {
   createDebouncedTask,
   formatStars,
   renderPublicationTierGroup,
+  resolvePaperHref,
   syncCardTriageControls,
   triggerCardTriagePop,
 } from "../shared.js";
@@ -139,10 +140,12 @@ function buildPaperCardEntry({ doc, paper, domainNameById, publicationTierNameBy
   const tierGroup = renderPublicationTierGroup(doc, paper, publicationTierNameById);
   const metaStripChildren = tierGroup ? [...metaItems, tierGroup] : metaItems;
 
+  const paperHref = resolvePaperHref(actions, paper.paper_id);
+
   const links = [
     el(doc, "a", {
       className: "ext-link",
-      href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
+      href: paperHref,
       dataset: { action: "open-paper", paperId: paper.paper_id },
       textContent: "阅读构思脉络",
       onClick: (evt) => {
@@ -244,7 +247,7 @@ function buildPaperCardEntry({ doc, paper, domainNameById, publicationTierNameBy
           "a",
           {
             className: "paper-title-link",
-            href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
+            href: paperHref,
             dataset: { action: "open-paper", paperId: paper.paper_id },
             onClick: (evt) => {
               if (evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return;

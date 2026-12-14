@@ -161,6 +161,8 @@ export function runViewTransition(doc, updateFn, { win = globalThis.window } = {
       callbackInvoked = true;
       updateFn();
     });
+    transition?.ready?.catch?.(() => {});
+    transition?.updateCallbackDone?.catch?.(() => {});
     const finished =
       transition && transition.finished && typeof transition.finished.then === "function"
         ? transition.finished.catch(() => {})

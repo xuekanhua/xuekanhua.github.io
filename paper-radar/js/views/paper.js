@@ -588,7 +588,10 @@ export function renderPaperReportView({
         renderPrimaryAction: (neighbor) =>
           el(doc, "a", {
             className: "btn",
-            href: `#/innovations?focus=${encodeURIComponent(neighbor.innovation_id)}`,
+            href:
+              typeof actions?.formatInnovationFocusHref === "function"
+                ? actions.formatInnovationFocusHref(neighbor.innovation_id)
+                : `#/innovations?focus=${encodeURIComponent(neighbor.innovation_id)}`,
             dataset: {
               action: "focus-neighbor-innovation",
               targetInnovationId: neighbor.innovation_id,
@@ -600,6 +603,7 @@ export function renderPaperReportView({
             },
           }),
         onOpenPaper: (pid) => actions.onOpenPaper?.(pid),
+        formatPaperHref: actions.formatPaperHref,
       });
 
     return el(

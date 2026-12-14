@@ -1,4 +1,5 @@
 const READER_STATE_KEY = "paperradar.readerState.v1";
+const MAIN_BRANCH_KEY = "main";
 
 export const LIST_PAGE_SIZES = Object.freeze([10, 20, 50]);
 export const DEFAULT_LIST_PAGE_SIZE = 10;
@@ -40,18 +41,81 @@ function toggleInList(list, id) {
   return [...list, target];
 }
 
-export function createReaderStateStore(storage) {
-  let state = {
-    theme: "light",
-    sidebarCollapsed: false,
-    listPageSize: DEFAULT_LIST_PAGE_SIZE,
-    deckPageSize: DEFAULT_DECK_PAGE_SIZE,
+function normalizeBranchKey(rawBranch) {
+  const trimmed = String(rawBranch || "").trim();
+  return trimmed || MAIN_BRANCH_KEY;
+}
+
+function createEmptyBranchBucket() {
+  return {
     readPaperIds: [],
     starredPaperIds: [],
     contrastBasketIds: [],
   };
+}
+
+function sanitizeBranchBucket(rawBucket) {
+  if (!rawBucket || typeof rawBucket !== "object") {
+    return createEmptyBranchBucket();
+  }
+  return {
+    readPaperIds: uniqueStrings(rawBucket.readPaperIds),
+    starredPaperIds: uniqueStrings(rawBucket.starredPaperIds),
+    contrastBasketIds: uniqueStrings(rawBucket.contrastBasketIds),
+  };
+}
+
+function parseBranchesPayload(parsed) {
+  if (parsed?.branches && typeof parsed.branches === "object" && !Array.isArray(parsed.branches)) {
+    const nextBranches = {
+      [MAIN_BRANCH_KEY]: createEmptyBranchBucket(),
+    };
+    for (const [rawSlug, rawBucket] of Object.entries(parsed.branches)) {
+      const slug = normalizeBranchKey(rawSlug);
+      nextBranches[slug] = sanitizeBranchBucket(rawBucket);
+    }
+    return nextBranches;
+  }
+  return {
+    [MAIN_BRANCH_KEY]: sanitizeBranchBucket(parsed),
+  };
+}
+
+function cloneBranchesMap(branches) {
+  const cloned = {};
+  for (const [slug, bucket] of Object.entries(branches || {})) {
+    cloned[slug] = {
+      readPaperIds: [...(bucket?.readPaperIds || [])],
+      starredPaperIds: [...(bucket?.starredPaperIds || [])],
+      contrastBasketIds: [...(bucket?.contrastBasketIds || [])],
+    };
+  }
+  return cloned;
+}
+
+export function createReaderStateStore(storage) {
+  let state = {
+    schemaVersion: 1,
+    theme: "light",
+    sidebarCollapsed: false,
+    listPageSize: DEFAULT_LIST_PAGE_SIZE,
+    deckPageSize: DEFAULT_DECK_PAGE_SIZE,
+    branches: {
+      [MAIN_BRANCH_KEY]: createEmptyBranchBucket(),
+    },
+  };
+  let activeBranch = MAIN_BRANCH_KEY;
   let selectedDomains = [];
 
+  function ensureBranchBucket(slug = activeBranch) {
+    const key = normalizeBranchKey(slug);
+    if (!state.branches[key]) {
+      state.branches[key] = createEmptyBranchBucket();
+    }
+    return state.branches[key];
+  }
+
+  let migratedLegacy = false;
   const raw = storage?.getItem(READER_STATE_KEY);
   if (raw) {
     try {
@@ -73,9 +137,13 @@ export function createReaderStateStore(storage) {
           DECK_PAGE_SIZES,
           DEFAULT_DECK_PAGE_SIZE
         );
-        state.readPaperIds = uniqueStrings(parsed.readPaperIds);
-        state.starredPaperIds = uniqueStrings(parsed.starredPaperIds);
-        state.contrastBasketIds = uniqueStrings(parsed.contrastBasketIds);
+        const hadBranches = Boolean(
+          parsed.branches && typeof parsed.branches === "object" && !Array.isArray(parsed.branches)
+        );
+        state.branches = parseBranchesPayload(parsed);
+        if (!hadBranches) {
+          migratedLegacy = true;
+        }
       }
     } catch {
       // keep clean defaults if local storage was malformed
@@ -86,16 +154,31 @@ export function createReaderStateStore(storage) {
     storage?.setItem(READER_STATE_KEY, JSON.stringify(state));
   }
 
+  if (migratedLegacy) {
+    persist();
+  }
+
   return {
+    getActiveBranch() {
+      return activeBranch;
+    },
+    setActiveBranch(nextBranch) {
+      activeBranch = normalizeBranchKey(nextBranch);
+      ensureBranchBucket(activeBranch);
+      selectedDomains = [];
+      return activeBranch;
+    },
     getState() {
+      const bucket = ensureBranchBucket(activeBranch);
       return {
+        activeBranch,
         theme: state.theme,
         sidebarCollapsed: state.sidebarCollapsed,
         listPageSize: state.listPageSize,
         deckPageSize: state.deckPageSize,
-        readPaperIds: [...state.readPaperIds],
-        starredPaperIds: [...state.starredPaperIds],
-        contrastBasketIds: [...state.contrastBasketIds],
+        readPaperIds: [...bucket.readPaperIds],
+        starredPaperIds: [...bucket.starredPaperIds],
+        contrastBasketIds: [...bucket.contrastBasketIds],
         selectedDomains: [...selectedDomains],
       };
     },
@@ -133,15 +216,18 @@ export function createReaderStateStore(storage) {
       return state.deckPageSize;
     },
     toggleRead(paperId) {
-      state.readPaperIds = toggleInList(state.readPaperIds, paperId);
+      const bucket = ensureBranchBucket(activeBranch);
+      bucket.readPaperIds = toggleInList(bucket.readPaperIds, paperId);
       persist();
     },
     toggleStar(paperId) {
-      state.starredPaperIds = toggleInList(state.starredPaperIds, paperId);
+      const bucket = ensureBranchBucket(activeBranch);
+      bucket.starredPaperIds = toggleInList(bucket.starredPaperIds, paperId);
       persist();
     },
     toggleBasket(paperId) {
-      state.contrastBasketIds = toggleInList(state.contrastBasketIds, paperId);
+      const bucket = ensureBranchBucket(activeBranch);
+      bucket.contrastBasketIds = toggleInList(bucket.contrastBasketIds, paperId);
       persist();
     },
     toggleDomain(domainId) {
@@ -151,6 +237,7 @@ export function createReaderStateStore(storage) {
       selectedDomains = [];
     },
     exportBackupJson() {
+      const mainBucket = ensureBranchBucket(MAIN_BRANCH_KEY);
       return JSON.stringify(
         {
           schemaVersion: 1,
@@ -158,9 +245,10 @@ export function createReaderStateStore(storage) {
           sidebarCollapsed: state.sidebarCollapsed,
           listPageSize: state.listPageSize,
           deckPageSize: state.deckPageSize,
-          readPaperIds: [...state.readPaperIds],
-          starredPaperIds: [...state.starredPaperIds],
-          contrastBasketIds: [...state.contrastBasketIds],
+          readPaperIds: [...mainBucket.readPaperIds],
+          starredPaperIds: [...mainBucket.starredPaperIds],
+          contrastBasketIds: [...mainBucket.contrastBasketIds],
+          branches: cloneBranchesMap(state.branches),
         },
         null,
         2
@@ -187,9 +275,8 @@ export function createReaderStateStore(storage) {
         DECK_PAGE_SIZES,
         DEFAULT_DECK_PAGE_SIZE
       );
-      state.readPaperIds = uniqueStrings(parsed.readPaperIds);
-      state.starredPaperIds = uniqueStrings(parsed.starredPaperIds);
-      state.contrastBasketIds = uniqueStrings(parsed.contrastBasketIds);
+      state.branches = parseBranchesPayload(parsed);
+      ensureBranchBucket(activeBranch);
       persist();
       return this.getState();
     },

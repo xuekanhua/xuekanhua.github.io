@@ -223,6 +223,14 @@ const SIDEBAR_ICON_SHAPES = {
   ],
   "chevron-left": [["path", { d: "M12.25 5.25L7.5 10L12.25 14.75" }]],
   "chevron-right": [["path", { d: "M7.75 5.25L12.5 10L7.75 14.75" }]],
+  "chevron-down": [["path", { d: "M5.25 7.75L10 12.5L14.75 7.75" }]],
+  branch: [
+    ["circle", { cx: "6", cy: "5.25", r: "2" }],
+    ["circle", { cx: "6", cy: "14.75", r: "2" }],
+    ["circle", { cx: "14.25", cy: "8.25", r: "2" }],
+    ["path", { d: "M6 7.25V12.75" }],
+    ["path", { d: "M14.25 10.25C14.25 12.6 12.2 13.75 8 14.25" }],
+  ],
 };
 
 export function createSidebarIcon(doc, name, { size = 16, className = "" } = {}) {

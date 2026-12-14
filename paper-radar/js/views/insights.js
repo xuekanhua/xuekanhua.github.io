@@ -24,6 +24,7 @@ import {
   HIGH_DELTA_VERDICTS,
   normalizeAllInnovations,
   normalizeTargetKey,
+  resolvePaperHref,
   splitCsvValues,
   toggleToken,
   verdictSealClass,
@@ -1515,7 +1516,7 @@ export function renderInsightsView({
             "a",
             {
               className: "drilldown-paper-pill",
-              href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
+              href: resolvePaperHref(actions, paper.paper_id),
               dataset: {
                 action: "open-drilldown-paper-summary",
                 paperId: paper.paper_id,
@@ -1610,7 +1611,7 @@ export function renderInsightsView({
                     "a",
                     {
                       className: "parent-paper-link",
-                      href: `#/paper/${encodeURIComponent(inn.paper_id)}`,
+                      href: resolvePaperHref(actions, inn.paper_id),
                       dataset: {
                         action: "open-drilldown-paper",
                         paperId: inn.paper_id,
@@ -1846,7 +1847,7 @@ export function renderInsightsView({
           "a",
           {
             className: "synthesis-paper-title-link",
-            href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
+            href: resolvePaperHref(actions, paper.paper_id),
             dataset: { action: "open-synthesis-paper", paperId: paper.paper_id },
             onClick: (evt) => {
               evt.preventDefault();
@@ -1864,7 +1865,7 @@ export function renderInsightsView({
         el(doc, "div", { className: "synthesis-report-jump-row" }, [
           el(doc, "a", {
             className: "ext-link",
-            href: `#/paper/${encodeURIComponent(paper.paper_id)}`,
+            href: resolvePaperHref(actions, paper.paper_id),
             dataset: { action: "open-synthesis-paper-report", paperId: paper.paper_id },
             textContent: "直达构思脉络报告",
             onClick: (evt) => {

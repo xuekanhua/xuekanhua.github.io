@@ -19,6 +19,9 @@ import {
 } from "./motion.js";
 import { refreshMermaidDiagrams } from "./renderers.js";
 import {
+  formatWorkbenchRoute,
+  MAIN_BRANCH_SLUG,
+  parseWorkbenchRoute,
   PRIMARY_WORKBENCH_VIEW_BY_KIND,
   PRIMARY_WORKBENCH_VIEWS,
   resolvePrimaryViewByRoute,
@@ -99,17 +102,20 @@ export async function mountWorkbench({
   let route = initialHash || "#/daily";
   let destroyed = false;
   let vaultEnvelope = null;
-  let decryptedPayload = null;
+  let rawVaultPayload = null;
+  let activeBranch = MAIN_BRANCH_SLUG;
+  let branchMenuOpen = false;
   let unlockError = "";
   let draftPassphrase = "";
   let rememberDevice = false;
+  const initialParsedRoute = parseWorkbenchRoute(route);
   let innovationFilterState = {
     ...createEmptyInnovationFilters(),
-    ...(route.startsWith("#/innovations") ? parseInnovationRouteQuery(route) || {} : {}),
+    ...(initialParsedRoute.kind === "innovations" ? parseInnovationRouteQuery(route) || {} : {}),
   };
   let insightsViewState = {
     ...createEmptyInsightsState(),
-    ...(route.startsWith("#/insights") ? parseInsightsRouteQuery(route) || {} : {}),
+    ...(initialParsedRoute.kind === "insights" ? parseInsightsRouteQuery(route) || {} : {}),
   };
   let dailyStatusFilter = "all";
   let dailyPage = 1;
@@ -203,8 +209,159 @@ export async function mountWorkbench({
     }
   }
 
+  function getBranchCatalog(payload = rawVaultPayload) {
+    if (!payload) return [];
+    const mainPapersCount = Array.isArray(payload.papers) ? payload.papers.length : 0;
+    const rawList = Array.isArray(payload.branches) ? payload.branches : [];
+    const normalized = [];
+    let hasMain = false;
+    for (const item of rawList) {
+      if (!item || typeof item !== "object") continue;
+      const slug = String(item.slug || "").trim();
+      if (!slug) continue;
+      const isMain = Boolean(item.is_main) || slug === MAIN_BRANCH_SLUG;
+      if (isMain) hasMain = true;
+      normalized.push({
+        slug: isMain ? MAIN_BRANCH_SLUG : slug,
+        name: String(item.name || (isMain ? "主干" : slug)).trim(),
+        description: String(item.description || "").trim(),
+        created_at: String(item.created_at || "").trim(),
+        is_main: isMain,
+        seeded_from_main: Boolean(item.seeded_from_main),
+        paper_count: Number.isFinite(Number(item.paper_count))
+          ? Number(item.paper_count)
+          : isMain
+            ? mainPapersCount
+            : Array.isArray(payload.branch_payloads?.[slug]?.papers)
+              ? payload.branch_payloads[slug].papers.length
+              : 0,
+      });
+    }
+    if (!hasMain) {
+      normalized.unshift({
+        slug: MAIN_BRANCH_SLUG,
+        name: "主干",
+        description: "",
+        created_at: "",
+        is_main: true,
+        seeded_from_main: false,
+        paper_count: mainPapersCount,
+      });
+    } else {
+      normalized.sort((a, b) => (a.is_main === b.is_main ? 0 : a.is_main ? -1 : 1));
+    }
+    return normalized;
+  }
+
+  function hasProjectBranches(payload = rawVaultPayload) {
+    return getBranchCatalog(payload).some((entry) => !entry.is_main && entry.slug !== MAIN_BRANCH_SLUG);
+  }
+
+  function getBranchMeta(slug = activeBranch, payload = rawVaultPayload) {
+    const catalog = getBranchCatalog(payload);
+    return (
+      catalog.find((entry) => entry.slug === slug) ||
+      catalog[0] || {
+        slug: MAIN_BRANCH_SLUG,
+        name: "主干",
+        description: "",
+        created_at: "",
+        is_main: true,
+        seeded_from_main: false,
+        paper_count: 0,
+      }
+    );
+  }
+
+  function getActiveBranchPayload() {
+    if (!rawVaultPayload) return null;
+    if (activeBranch === MAIN_BRANCH_SLUG) {
+      return rawVaultPayload;
+    }
+    return rawVaultPayload.branch_payloads?.[activeBranch] || rawVaultPayload;
+  }
+
+  function isKnownBranch(slug, payload = rawVaultPayload) {
+    if (!slug || slug === MAIN_BRANCH_SLUG) return true;
+    const catalog = getBranchCatalog(payload);
+    return catalog.some((entry) => entry.slug === slug) && Boolean(payload?.branch_payloads?.[slug]);
+  }
+
+  function resolveRouteAgainstVault(rawHash, payload = rawVaultPayload) {
+    const parsed = parseWorkbenchRoute(rawHash);
+    if (!payload) {
+      const canonicalHash = formatWorkbenchRoute({
+        branch: parsed.branch,
+        kind: parsed.kind,
+        paperId: parsed.paperId,
+        query: parsed.query,
+      });
+      return {
+        ...parsed,
+        canonicalHash,
+        unknownBranchSlug: "",
+      };
+    }
+
+    if (isKnownBranch(parsed.branch, payload)) {
+      const canonicalHash = formatWorkbenchRoute({
+        branch: parsed.branch,
+        kind: parsed.kind,
+        paperId: parsed.paperId,
+        query: parsed.query,
+      });
+      return {
+        ...parsed,
+        canonicalHash,
+        unknownBranchSlug: "",
+      };
+    }
+
+    let fallbackKind = parsed.kind;
+    let fallbackPaperId = "";
+    const fallbackQuery = "";
+    if (parsed.kind === "paper") {
+      const mainHasPaper = (payload.papers || []).some((p) => p.paper_id === parsed.paperId);
+      if (mainHasPaper) {
+        fallbackKind = "paper";
+        fallbackPaperId = parsed.paperId;
+      } else {
+        fallbackKind = "daily";
+        fallbackPaperId = "";
+      }
+    }
+
+    const canonicalHash = formatWorkbenchRoute({
+      branch: MAIN_BRANCH_SLUG,
+      kind: fallbackKind,
+      paperId: fallbackPaperId,
+      query: fallbackQuery,
+    });
+    return {
+      branch: MAIN_BRANCH_SLUG,
+      kind: fallbackKind,
+      paperId: fallbackPaperId,
+      query: fallbackQuery,
+      explicitBranch: false,
+      recognized: true,
+      canonicalHash,
+      unknownBranchSlug: parsed.branch,
+    };
+  }
+
+  function resetPerBranchTransientState(nextBranch) {
+    dailyStatusFilter = "all";
+    dailyPage = 1;
+    deckState = createEmptyDeckState();
+    innovationFilterState = createEmptyInnovationFilters();
+    insightsViewState = createEmptyInsightsState();
+    paperReturnRoute = formatWorkbenchRoute({ branch: nextBranch, kind: "daily" });
+    stateStore.setActiveBranch(nextBranch);
+  }
+
   function hydrateInnovationFiltersFromRoute(targetRoute) {
-    if (!String(targetRoute || "").startsWith("#/innovations")) return;
+    const parsedRoute = parseWorkbenchRoute(targetRoute);
+    if (parsedRoute.kind !== "innovations") return;
     const parsed = parseInnovationRouteQuery(targetRoute);
     if (parsed) {
       innovationFilterState = {
@@ -215,7 +372,8 @@ export async function mountWorkbench({
   }
 
   function hydrateInsightsStateFromRoute(targetRoute) {
-    if (!String(targetRoute || "").startsWith("#/insights")) return;
+    const parsedRoute = parseWorkbenchRoute(targetRoute);
+    if (parsedRoute.kind !== "insights") return;
     const parsed = parseInsightsRouteQuery(targetRoute);
     if (parsed) {
       const pageResets = parsed.domains ? resetInsightsPages() : {};
@@ -242,12 +400,14 @@ export async function mountWorkbench({
   }
 
   function routeKind() {
-    if (route.startsWith("#/paper/")) return "paper";
-    return resolvePrimaryViewByRoute(route)?.kind || "daily";
+    const parsed = parseWorkbenchRoute(route);
+    if (parsed.kind === "paper") return "paper";
+    return PRIMARY_WORKBENCH_VIEW_BY_KIND[parsed.kind]?.kind || "daily";
   }
 
   function getValidBasketPaperIds() {
-    const known = new Set((decryptedPayload?.papers || []).map((p) => p.paper_id));
+    const activePayload = getActiveBranchPayload();
+    const known = new Set((activePayload?.papers || []).map((p) => p.paper_id));
     return stateStore.getState().contrastBasketIds.filter((id) => known.has(id));
   }
 
@@ -366,7 +526,8 @@ export async function mountWorkbench({
 
   function showBasketToast(paperId, added) {
     const count = stateStore.getState().contrastBasketIds.length;
-    const paper = (decryptedPayload?.papers || []).find((item) => item.paper_id === paperId);
+    const activePayload = getActiveBranchPayload();
+    const paper = (activePayload?.papers || []).find((item) => item.paper_id === paperId);
     const shortTitle = paper?.title_zh
       ? paper.title_zh.length > 18
         ? `${paper.title_zh.slice(0, 18)}…`
@@ -407,6 +568,7 @@ export async function mountWorkbench({
 
   function handleToggleSidebar() {
     sidebarTooltipController.hide();
+    setBranchMenuOpen(false);
     const collapsed = stateStore.toggleSidebarCollapsed();
     syncShellChrome({ animateNav: true });
     if (unlockedShell?.brandMarkEl) {
@@ -420,24 +582,79 @@ export async function mountWorkbench({
     }
   }
 
+  let branchMenuListenersAttached = false;
+
+  function attachBranchMenuDismissListeners() {
+    if (branchMenuListenersAttached || typeof doc?.addEventListener !== "function") return;
+    doc.addEventListener("click", onDocumentClick);
+    branchMenuListenersAttached = true;
+  }
+
+  function detachBranchMenuDismissListeners() {
+    if (!branchMenuListenersAttached || typeof doc?.removeEventListener !== "function") return;
+    doc.removeEventListener("click", onDocumentClick);
+    branchMenuListenersAttached = false;
+  }
+
+  function setBranchMenuOpen(nextOpen) {
+    branchMenuOpen = Boolean(nextOpen);
+    const switcher = unlockedShell?.branchSwitcher;
+    if (!switcher) {
+      branchMenuOpen = false;
+      detachBranchMenuDismissListeners();
+      return;
+    }
+    switcher.triggerBtn.setAttribute("aria-expanded", branchMenuOpen ? "true" : "false");
+    switcher.rootEl.classList.toggle("is-menu-open", branchMenuOpen);
+    switcher.menuEl.dataset.open = branchMenuOpen ? "true" : "false";
+    switcher.menuEl.classList.toggle("is-open", branchMenuOpen);
+    if (branchMenuOpen) {
+      switcher.menuEl.removeAttribute("hidden");
+      switcher.menuEl.hidden = false;
+      sidebarTooltipController.hide();
+      attachBranchMenuDismissListeners();
+      const collapsedDesktop = Boolean(stateStore.getState().sidebarCollapsed) && !isMobileViewport();
+      if (collapsedDesktop && typeof switcher.triggerBtn.getBoundingClientRect === "function") {
+        const rect = switcher.triggerBtn.getBoundingClientRect();
+        if (rect && (rect.top > 0 || rect.height > 0)) {
+          switcher.menuEl.style.setProperty("--branch-popover-top", `${Math.max(12, Math.round(rect.top))}px`);
+        }
+      }
+    } else {
+      switcher.menuEl.setAttribute("hidden", "");
+      switcher.menuEl.hidden = true;
+      detachBranchMenuDismissListeners();
+    }
+  }
+
+  function selectBranch(nextSlug) {
+    setBranchMenuOpen(false);
+    const targetSlug = String(nextSlug || "").trim() || MAIN_BRANCH_SLUG;
+    if (!rawVaultPayload) return;
+    if (!isKnownBranch(targetSlug, rawVaultPayload)) return;
+    if (targetSlug === activeBranch) return;
+    const currentKind = routeKind();
+    const targetKind = currentKind === "paper" ? "daily" : currentKind;
+    navigateTo(formatWorkbenchRoute({ branch: targetSlug, kind: targetKind }), {
+      useTransition: true,
+    });
+  }
+
   function lockVault() {
     shortcutController.detach();
     clearPersistedVaultKey(storage);
     sidebarTooltipController.hide();
+    setBranchMenuOpen(false);
     dismissToast({ immediate: true });
     cleanupActiveView();
     clearAllTimersAndAnimations();
-    decryptedPayload = null;
+    rawVaultPayload = null;
+    activeBranch = MAIN_BRANCH_SLUG;
     unlockedShell = null;
     draftPassphrase = "";
     rememberDevice = false;
     unlockError = "";
-    dailyStatusFilter = "all";
-    dailyPage = 1;
-    deckState = createEmptyDeckState();
-    innovationFilterState = createEmptyInnovationFilters();
-    insightsViewState = createEmptyInsightsState();
-    paperReturnRoute = "#/daily";
+    resetPerBranchTransientState(MAIN_BRANCH_SLUG);
     pendingUnlockReveal = false;
     pendingFocusInnovationSearch = false;
     renderLockedScreen();
@@ -459,7 +676,7 @@ export async function mountWorkbench({
       synthesisPage: 1,
       candidatePage: 1,
     };
-    navigateTo("#/insights");
+    navigateTo(formatWorkbenchRoute({ branch: activeBranch, kind: "insights" }));
   }
 
   function syncMountedViewStateInPlace(readerState, { changeType = "bulk", paperId = "" } = {}) {
@@ -491,7 +708,7 @@ export async function mountWorkbench({
     }
 
     const handledInPlace = syncMountedViewStateInPlace(nextState, { changeType, paperId });
-    if (!handledInPlace && decryptedPayload) {
+    if (!handledInPlace && rawVaultPayload) {
       mountActiveView();
     }
   }
@@ -532,24 +749,42 @@ export async function mountWorkbench({
         }
         return false;
       },
+      formatPaperHref(paperId) {
+        return formatWorkbenchRoute({ branch: activeBranch, kind: "paper", paperId });
+      },
+      formatInnovationFocusHref(innovationId) {
+        return formatWorkbenchRoute({
+          branch: activeBranch,
+          kind: "innovations",
+          query: `focus=${encodeURIComponent(innovationId)}`,
+        });
+      },
       onOpenPaper(paperId) {
-        navigateTo(`#/paper/${encodeURIComponent(paperId)}`);
+        navigateTo(formatWorkbenchRoute({ branch: activeBranch, kind: "paper", paperId }));
       },
       onBackToDaily() {
-        navigateTo("#/daily");
+        navigateTo(formatWorkbenchRoute({ branch: activeBranch, kind: "daily" }));
       },
       onBackFromPaper() {
-        navigateTo(paperReturnRoute || "#/daily");
+        navigateTo(
+          paperReturnRoute || formatWorkbenchRoute({ branch: activeBranch, kind: "daily" })
+        );
       },
       onDrillInnovations(filters = {}) {
         innovationFilterState = {
           ...createEmptyInnovationFilters(),
           ...filters,
         };
-        navigateTo("#/innovations");
+        navigateTo(formatWorkbenchRoute({ branch: activeBranch, kind: "innovations" }));
       },
       onFocusInnovation(innovationId) {
-        navigateTo(`#/innovations?focus=${encodeURIComponent(innovationId)}`);
+        navigateTo(
+          formatWorkbenchRoute({
+            branch: activeBranch,
+            kind: "innovations",
+            query: `focus=${encodeURIComponent(innovationId)}`,
+          })
+        );
       },
       onOpenSynthesis(paperIds = []) {
         openSynthesisTable(paperIds);
@@ -611,12 +846,14 @@ export async function mountWorkbench({
     pendingUnlockReveal = false;
 
     let element;
+    const activePayload = getActiveBranchPayload();
+    const parsedRoute = parseWorkbenchRoute(route);
     const kind = routeKind();
 
     if (kind === "deck") {
       element = renderPaperDeckView({
         doc,
-        payload: decryptedPayload,
+        payload: activePayload,
         deckState,
         onUpdateDeckState(nextState) {
           deckState = nextState;
@@ -628,7 +865,7 @@ export async function mountWorkbench({
     } else if (kind === "insights") {
       element = renderInsightsView({
         doc,
-        payload: decryptedPayload,
+        payload: activePayload,
         insightsState: insightsViewState,
         onUpdateInsightsState(nextState) {
           insightsViewState = nextState;
@@ -640,7 +877,7 @@ export async function mountWorkbench({
     } else if (kind === "innovations") {
       element = renderInnovationsView({
         doc,
-        payload: decryptedPayload,
+        payload: activePayload,
         filterState: innovationFilterState,
         onUpdateFilterState(nextState) {
           innovationFilterState = nextState;
@@ -650,11 +887,10 @@ export async function mountWorkbench({
         ...shellHooks,
       });
     } else if (kind === "paper") {
-      const rawId = route.slice("#/paper/".length).split("?")[0];
-      const paperId = decodeURIComponent(rawId);
+      const paperId = parsedRoute.paperId;
       element = renderPaperReportView({
         doc,
-        payload: decryptedPayload,
+        payload: activePayload,
         paperId,
         readerState: stateStore.getState(),
         returnOrigin: resolvePrimaryViewByRoute(paperReturnRoute)?.kind || "daily",
@@ -664,7 +900,7 @@ export async function mountWorkbench({
     } else {
       element = renderDailyFeedView({
         doc,
-        payload: decryptedPayload,
+        payload: activePayload,
         readerState: stateStore.getState(),
         dailyStatusFilter,
         onChangeDailyStatusFilter(nextStatus) {
@@ -692,8 +928,55 @@ export async function mountWorkbench({
     };
   }
 
+  function buildActiveBranchBanner() {
+    if (activeBranch === MAIN_BRANCH_SLUG || !hasProjectBranches(rawVaultPayload)) {
+      return null;
+    }
+    const meta = getBranchMeta(activeBranch);
+    const metaNodes = [
+      el(doc, "span", { className: "active-branch-pill", textContent: "项目分支" }),
+      el(doc, "strong", { className: "active-branch-name", textContent: meta.name }),
+      el(doc, "span", {
+        className: "active-branch-count",
+        textContent: `${meta.paper_count} 篇`,
+      }),
+      meta.description
+        ? el(doc, "span", { className: "active-branch-desc", textContent: meta.description })
+        : null,
+    ].filter(Boolean);
+
+    return el(
+      doc,
+      "aside",
+      {
+        className: "active-branch-banner",
+        role: "region",
+        "aria-label": `当前项目分支：${meta.name}`,
+        dataset: {
+          role: "active-branch-badge",
+          branchSlug: meta.slug,
+        },
+      },
+      [
+        el(doc, "div", { className: "active-branch-info" }, [
+          el(doc, "span", { className: "active-branch-icon", "aria-hidden": "true" }, [
+            createSidebarIcon(doc, "branch", { size: 15 }),
+          ]),
+          el(doc, "div", { className: "active-branch-text" }, metaNodes),
+        ]),
+        el(doc, "button", {
+          type: "button",
+          className: "btn btn-compact active-branch-return-btn",
+          dataset: { action: "switch-to-main" },
+          textContent: "返回主干",
+          onClick: () => selectBranch(MAIN_BRANCH_SLUG),
+        }),
+      ]
+    );
+  }
+
   function mountActiveView() {
-    if (destroyed || !decryptedPayload || !unlockedShell) return;
+    if (destroyed || !rawVaultPayload || !unlockedShell) return;
     cleanupActiveView();
     const { kind, element, cleanups, syncHooks, mountHooks } = renderActiveRouteView();
     activeViewKind = kind;
@@ -701,7 +984,8 @@ export async function mountWorkbench({
     activeViewCleanups = cleanups;
     activeViewSyncHooks = syncHooks;
     unlockedShell.mainContainerEl.className = `app-main app-main-${kind}`;
-    unlockedShell.mainContainerEl.replaceChildren(element);
+    const branchBannerEl = buildActiveBranchBanner();
+    unlockedShell.mainContainerEl.replaceChildren(...[branchBannerEl, element].filter(Boolean));
     for (const onMount of mountHooks || []) {
       try {
         onMount();
@@ -737,6 +1021,25 @@ export async function mountWorkbench({
     unlockedShell.themeToggleBtn.setAttribute("aria-label", themeLabel);
     unlockedShell.themeToggleBtn.dataset.tooltipLabel = themeLabel;
 
+    const switcher = unlockedShell.branchSwitcher;
+    if (switcher) {
+      const meta = getBranchMeta(activeBranch);
+      const isProject = !meta.is_main && meta.slug !== MAIN_BRANCH_SLUG;
+      const triggerAria = `切换雷达分支：当前 ${meta.name}（${meta.paper_count} 篇）`;
+      switcher.rootEl.classList.toggle("is-project-branch", isProject);
+      switcher.rootEl.dataset.activeBranch = meta.slug;
+      switcher.triggerBtn.classList.toggle("is-project-branch", isProject);
+      switcher.triggerBtn.setAttribute("aria-label", triggerAria);
+      switcher.triggerBtn.dataset.tooltipLabel = `当前分支：${meta.name}`;
+      switcher.triggerNameEl.textContent = meta.name;
+      switcher.triggerCountEl.textContent = `${meta.paper_count}`;
+      for (const [slug, optionBtn] of switcher.optionEls.entries()) {
+        const selected = slug === activeBranch;
+        optionBtn.setAttribute("aria-selected", selected ? "true" : "false");
+        optionBtn.classList.toggle("is-selected", selected);
+      }
+    }
+
     sidebarTooltipController.refresh();
   }
 
@@ -750,13 +1053,20 @@ export async function mountWorkbench({
     }
 
     const collapsed = Boolean(currentState.sidebarCollapsed);
+    const isProjectBranch = activeBranch !== MAIN_BRANCH_SLUG;
     unlockedShell.shellEl.classList.toggle("is-sidebar-collapsed", collapsed);
+    unlockedShell.shellEl.classList.toggle("is-project-branch", isProjectBranch);
     unlockedShell.shellEl.dataset.sidebarCollapsed = String(collapsed);
+    unlockedShell.shellEl.dataset.activeBranch = activeBranch;
     if (collapsed && !isMobileViewport()) {
       unlockedShell.homeLink.setAttribute("tabindex", "-1");
     } else {
       unlockedShell.homeLink.removeAttribute("tabindex");
     }
+
+    const homeHref = formatWorkbenchRoute({ branch: activeBranch, kind: "daily" });
+    unlockedShell.homeLink.href = homeHref;
+    unlockedShell.homeLink.setAttribute("href", homeHref);
 
     syncSidebarControlMetadata(currentState);
 
@@ -765,6 +1075,9 @@ export async function mountWorkbench({
     let activeTab = null;
     for (const view of PRIMARY_WORKBENCH_VIEWS) {
       const tabEl = unlockedShell.navTabs[view.kind];
+      const nextHref = formatWorkbenchRoute({ branch: activeBranch, kind: view.kind });
+      tabEl.href = nextHref;
+      tabEl.setAttribute("href", nextHref);
       const active = activePrimaryKind === view.kind;
       tabEl.classList.toggle("is-active", active);
       if (active) {
@@ -801,7 +1114,7 @@ export async function mountWorkbench({
         },
         onClick: (evt) => {
           evt.preventDefault();
-          navigateTo("#/daily");
+          navigateTo(formatWorkbenchRoute({ branch: activeBranch, kind: "daily" }));
         },
       },
       [
@@ -856,7 +1169,7 @@ export async function mountWorkbench({
       dataset: { role: "nav-indicator", visible: "false" },
     });
 
-    const buildPrimaryNavTab = ({ href, action, shortLabel, label, icon }) =>
+    const buildPrimaryNavTab = ({ kind, href, action, shortLabel, label, icon }) =>
       el(
         doc,
         "a",
@@ -867,7 +1180,7 @@ export async function mountWorkbench({
           dataset: { action, shortLabel, tooltipLabel: label },
           onClick: (evt) => {
             evt.preventDefault();
-            navigateTo(href);
+            navigateTo(formatWorkbenchRoute({ branch: activeBranch, kind }));
           },
         },
         [
@@ -882,7 +1195,8 @@ export async function mountWorkbench({
     const primaryNavTabEls = [];
     for (const view of PRIMARY_WORKBENCH_VIEWS) {
       const tabEl = buildPrimaryNavTab({
-        href: view.route,
+        kind: view.kind,
+        href: formatWorkbenchRoute({ branch: activeBranch, kind: view.kind }),
         action: view.action,
         shortLabel: view.shortLabel,
         label: view.label,
@@ -890,6 +1204,137 @@ export async function mountWorkbench({
       });
       navTabs[view.kind] = tabEl;
       primaryNavTabEls.push(tabEl);
+    }
+
+    let branchSwitcher = null;
+    if (hasProjectBranches(rawVaultPayload)) {
+      const catalog = getBranchCatalog(rawVaultPayload);
+      const currentMeta = getBranchMeta(activeBranch);
+      const triggerNameEl = el(doc, "span", {
+        className: "sidebar-branch-name",
+        textContent: currentMeta.name,
+      });
+      const triggerCountEl = el(doc, "span", {
+        className: "sidebar-branch-count",
+        textContent: String(currentMeta.paper_count),
+      });
+      const triggerBtn = el(
+        doc,
+        "button",
+        {
+          type: "button",
+          className:
+            activeBranch !== MAIN_BRANCH_SLUG
+              ? "btn sidebar-branch-trigger is-project-branch"
+              : "btn sidebar-branch-trigger",
+          "aria-haspopup": "listbox",
+          "aria-expanded": "false",
+          "aria-controls": "sidebar-branch-listbox",
+          "aria-label": `切换雷达分支：当前 ${currentMeta.name}（${currentMeta.paper_count} 篇）`,
+          dataset: {
+            action: "toggle-branch-menu",
+            tooltipLabel: `当前分支：${currentMeta.name}`,
+          },
+          onClick: (evt) => {
+            evt.stopPropagation?.();
+            setBranchMenuOpen(!branchMenuOpen);
+          },
+        },
+        [
+          el(doc, "span", { className: "sidebar-item-icon sidebar-branch-icon-slot", "aria-hidden": "true" }, [
+            createSidebarIcon(doc, "branch"),
+            el(doc, "span", { className: "sidebar-branch-dot", "aria-hidden": "true" }),
+          ]),
+          el(doc, "span", { className: "sidebar-item-label sidebar-branch-trigger-label" }, [
+            triggerNameEl,
+            triggerCountEl,
+          ]),
+          el(doc, "span", { className: "sidebar-branch-caret", "aria-hidden": "true" }, [
+            createSidebarIcon(doc, "chevron-down", { size: 13 }),
+          ]),
+        ]
+      );
+
+      const optionEls = new Map();
+      const optionNodes = catalog.map((branchEntry) => {
+        const selected = branchEntry.slug === activeBranch;
+        const optBtn = el(
+          doc,
+          "button",
+          {
+            type: "button",
+            role: "option",
+            className: selected ? "sidebar-branch-option is-selected" : "sidebar-branch-option",
+            "aria-selected": selected ? "true" : "false",
+            dataset: {
+              action: "select-branch",
+              branchSlug: branchEntry.slug,
+              branchIsMain: String(Boolean(branchEntry.is_main)),
+            },
+            onClick: (evt) => {
+              evt.stopPropagation?.();
+              selectBranch(branchEntry.slug);
+            },
+          },
+          [
+            el(doc, "span", { className: "sidebar-branch-option-main" }, [
+              el(doc, "span", {
+                className: "sidebar-branch-option-name",
+                textContent: branchEntry.name,
+              }),
+              el(doc, "span", {
+                className: branchEntry.is_main
+                  ? "sidebar-branch-kind is-main"
+                  : "sidebar-branch-kind is-project",
+                textContent: branchEntry.is_main ? "主干" : "项目",
+              }),
+            ]),
+            el(doc, "span", {
+              className: "sidebar-branch-option-count",
+              dataset: { role: "branch-paper-count" },
+              textContent: `${branchEntry.paper_count} 篇`,
+            }),
+          ]
+        );
+        optionEls.set(branchEntry.slug, optBtn);
+        return optBtn;
+      });
+
+      const menuEl = el(
+        doc,
+        "div",
+        {
+          id: "sidebar-branch-listbox",
+          className: "sidebar-branch-menu",
+          role: "listbox",
+          "aria-label": "雷达分支列表",
+          hidden: true,
+          dataset: { role: "branch-menu", open: "false" },
+        },
+        optionNodes
+      );
+
+      const rootEl = el(
+        doc,
+        "div",
+        {
+          className:
+            activeBranch !== MAIN_BRANCH_SLUG
+              ? "sidebar-branch-switcher is-project-branch"
+              : "sidebar-branch-switcher",
+          dataset: { role: "branch-switcher", activeBranch },
+        },
+        [triggerBtn, menuEl]
+      );
+
+      branchSwitcher = {
+        rootEl,
+        triggerBtn,
+        triggerNameEl,
+        triggerCountEl,
+        menuEl,
+        optionEls,
+      };
     }
 
     const primaryNavEl = el(
@@ -1057,6 +1502,7 @@ export async function mountWorkbench({
 
     for (const trigger of [
       collapseBtn,
+      branchSwitcher?.triggerBtn,
       ...primaryNavTabEls,
       basketCountBtn,
       exportBtn,
@@ -1064,7 +1510,7 @@ export async function mountWorkbench({
       themeToggleBtn,
       lockBtn,
       shortcutHelpBtn,
-    ]) {
+    ].filter(Boolean)) {
       sidebarTooltipController.bindTrigger(trigger);
     }
 
@@ -1085,7 +1531,7 @@ export async function mountWorkbench({
         className: "app-sidebar",
         dataset: { role: "sidebar" },
       },
-      [masthead, primaryNavEl, controlsEl]
+      [masthead, branchSwitcher?.rootEl, primaryNavEl, controlsEl].filter(Boolean)
     );
     sidebarEl.addEventListener("scroll", () => sidebarTooltipController.hide(), { passive: true });
 
@@ -1136,6 +1582,7 @@ export async function mountWorkbench({
       homeLink,
       brandMarkEl,
       collapseBtn,
+      branchSwitcher,
       primaryNavEl,
       navIndicatorEl,
       navTabs,
@@ -1254,13 +1701,13 @@ export async function mountWorkbench({
             } else {
               clearPersistedVaultKey(storage);
             }
-            decryptedPayload = payload;
+            rawVaultPayload = payload;
             draftPassphrase = "";
             unlockError = "";
             mountUnlockedExperience({ useTransition: true });
           } catch {
             if (destroyed) return;
-            decryptedPayload = null;
+            rawVaultPayload = null;
             unlockError = "主密码校验未通过，密文包未被解密。请核对主密码后重试。";
             renderUnlockError();
           }
@@ -1309,7 +1756,18 @@ export async function mountWorkbench({
   }
 
   function mountUnlockedExperience({ useTransition = false } = {}) {
-    if (destroyed || !decryptedPayload) return;
+    if (destroyed || !rawVaultPayload) return;
+
+    const resolved = resolveRouteAgainstVault(route, rawVaultPayload);
+    activeBranch = resolved.branch;
+    stateStore.setActiveBranch(activeBranch);
+    route = resolved.canonicalHash;
+    paperReturnRoute = formatWorkbenchRoute({ branch: activeBranch, kind: "daily" });
+    hydrateInnovationFiltersFromRoute(route);
+    hydrateInsightsStateFromRoute(route);
+    if (typeof window !== "undefined" && window.location && window.location.hash !== route) {
+      window.location.hash = route;
+    }
 
     const applyMount = () => {
       lockedShell = null;
@@ -1322,6 +1780,12 @@ export async function mountWorkbench({
       syncShellChrome({ animateNav: false });
       shortcutController.attach();
       motionScope.track(triggerBrandMorph(unlockedShell.brandMarkEl, { win: getHostWindow() }));
+      if (resolved.unknownBranchSlug) {
+        showToast({
+          message: `项目分支「${resolved.unknownBranchSlug}」不存在或已销毁，已切回主干。`,
+          tone: "cobalt",
+        });
+      }
     };
 
     if (useTransition) {
@@ -1335,7 +1799,7 @@ export async function mountWorkbench({
     stateStore.importBackupJson(rawJson);
     shortcutController.clearListFocus();
     syncShellChrome({ animateNav: false });
-    if (decryptedPayload && unlockedShell) {
+    if (rawVaultPayload && unlockedShell) {
       const handled = syncMountedViewStateInPlace(stateStore.getState(), { changeType: "bulk" });
       if (!handled) {
         mountActiveView();
@@ -1367,7 +1831,7 @@ export async function mountWorkbench({
   }
 
   function focusContextualSearch() {
-    if (!decryptedPayload || destroyed) return;
+    if (!rawVaultPayload || destroyed) return;
     if (routeKind() === "deck") {
       scheduleSearchInputFocus("deck", '[data-role="deck-search-input"]');
       return;
@@ -1376,7 +1840,7 @@ export async function mountWorkbench({
   }
 
   function focusInnovationSearch() {
-    if (!decryptedPayload || destroyed) return;
+    if (!rawVaultPayload || destroyed) return;
     if (
       routeKind() === "innovations" &&
       scheduleSearchInputFocus("innovations", '[data-role="innovation-search-input"]')
@@ -1384,28 +1848,48 @@ export async function mountWorkbench({
       return;
     }
     pendingFocusInnovationSearch = true;
-    navigateTo("#/innovations");
+    navigateTo(formatWorkbenchRoute({ branch: activeBranch, kind: "innovations" }));
   }
 
   function navigateTo(nextHash, { useTransition = true } = {}) {
     const previousRoute = route;
     const previousKind = routeKind();
+    const previousBranch = activeBranch;
     const previousPath = previousRoute.split("?")[0];
-    route = nextHash || "#/daily";
-    const nextKind = routeKind();
-    if (nextKind === "paper" && previousKind !== "paper") {
-      paperReturnRoute = PRIMARY_WORKBENCH_VIEW_BY_KIND[previousKind]?.route || "#/daily";
+
+    setBranchMenuOpen(false);
+
+    if (!rawVaultPayload) {
+      route = nextHash || "#/daily";
+      hydrateInnovationFiltersFromRoute(route);
+      hydrateInsightsStateFromRoute(route);
+      if (typeof window !== "undefined" && window.location && window.location.hash !== route) {
+        window.location.hash = route;
+      }
+      if (!lockedShell) renderLockedScreen();
+      return;
     }
-    const pathChanged = route.split("?")[0] !== previousPath;
+
+    const resolved = resolveRouteAgainstVault(nextHash || "#/daily", rawVaultPayload);
+    const branchChanged = resolved.branch !== previousBranch;
+    if (branchChanged) {
+      activeBranch = resolved.branch;
+      resetPerBranchTransientState(activeBranch);
+    }
+
+    route = resolved.canonicalHash;
+    const nextKind = resolved.kind;
+    if (nextKind === "paper" && previousKind !== "paper" && !branchChanged) {
+      paperReturnRoute = formatWorkbenchRoute({
+        branch: activeBranch,
+        kind: PRIMARY_WORKBENCH_VIEW_BY_KIND[previousKind]?.kind || "daily",
+      });
+    }
+    const pathChanged = route.split("?")[0] !== previousPath || branchChanged;
     hydrateInnovationFiltersFromRoute(route);
     hydrateInsightsStateFromRoute(route);
     if (typeof window !== "undefined" && window.location && window.location.hash !== route) {
       window.location.hash = route;
-    }
-
-    if (!decryptedPayload) {
-      if (!lockedShell) renderLockedScreen();
-      return;
     }
 
     const applyNavigation = () => {
@@ -1431,6 +1915,12 @@ export async function mountWorkbench({
           navWin.scrollTo(0, 0);
         }
       }
+      if (resolved.unknownBranchSlug) {
+        showToast({
+          message: `项目分支「${resolved.unknownBranchSlug}」不存在或已销毁，已切回主干。`,
+          tone: "cobalt",
+        });
+      }
     };
 
     if (useTransition && pathChanged) {
@@ -1442,7 +1932,7 @@ export async function mountWorkbench({
 
   const shortcutController = createKeyboardShortcutController({
     doc,
-    isUnlocked: () => Boolean(!destroyed && decryptedPayload && unlockedShell),
+    isUnlocked: () => Boolean(!destroyed && rawVaultPayload && unlockedShell),
     getRouteKind: () => routeKind(),
     getListCards: () => {
       if (!activeViewRoot) return [];
@@ -1457,8 +1947,17 @@ export async function mountWorkbench({
     getCurrentPaperId: () =>
       activeViewKind === "paper" ? activeViewRoot?.dataset?.paperId || "" : "",
     getOverlayHost: () => unlockedShell?.overlayRegionEl || null,
+    isBranchMenuOpen: () => branchMenuOpen,
+    closeBranchMenu: () => setBranchMenuOpen(false),
     actions: createSharedActions(),
   });
+
+  const onDocumentClick = (evt) => {
+    if (!branchMenuOpen || !unlockedShell?.branchSwitcher) return;
+    if (!unlockedShell.branchSwitcher.rootEl.contains?.(evt.target)) {
+      setBranchMenuOpen(false);
+    }
+  };
 
   const onWindowHashChange = () => {
     if (typeof window !== "undefined") {
@@ -1468,6 +1967,9 @@ export async function mountWorkbench({
 
   const onWindowResize = () => {
     sidebarTooltipController.hide();
+    if (branchMenuOpen) {
+      setBranchMenuOpen(false);
+    }
     if (unlockedShell) {
       syncShellChrome({ animateNav: false });
     }
@@ -1483,14 +1985,14 @@ export async function mountWorkbench({
     if (storage?.getItem("paperradar.rememberedKey.v1")) {
       const restoredPayload = await tryUnlockWithPersistedKey(crypto, storage, envelope);
       if (!destroyed && restoredPayload) {
-        decryptedPayload = restoredPayload;
+        rawVaultPayload = restoredPayload;
       }
     }
   } catch {
     // Fall back quietly to manual unlock screen if vault cannot be fetched yet
   }
 
-  if (decryptedPayload) {
+  if (rawVaultPayload) {
     mountUnlockedExperience({ useTransition: false });
   } else {
     renderLockedScreen();
@@ -1512,7 +2014,7 @@ export async function mountWorkbench({
         ...createEmptyInnovationFilters(),
         ...filters,
       };
-      navigateTo("#/innovations");
+      navigateTo(formatWorkbenchRoute({ branch: activeBranch, kind: "innovations" }));
     },
     openSynthesis(paperIds = []) {
       openSynthesisTable(paperIds);
@@ -1530,9 +2032,10 @@ export async function mountWorkbench({
       dismissToast({ immediate: true });
       cleanupActiveView();
       clearAllTimersAndAnimations();
-      decryptedPayload = null;
+      rawVaultPayload = null;
       unlockedShell = null;
       lockedShell = null;
+      detachBranchMenuDismissListeners();
       if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
         window.removeEventListener("hashchange", onWindowHashChange);
         window.removeEventListener("resize", onWindowResize);

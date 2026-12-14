@@ -26,6 +26,7 @@ import {
   matchesAxisSelection,
   matchesSearchTokens,
   normalizeAllInnovations,
+  resolvePaperHref,
   splitCsvValues,
   toggleToken,
   verdictSealClass,
@@ -716,6 +717,7 @@ export function renderInnovationsView({
           onClick: () => jumpToCompareNeighbor(inn, neighbor),
         }),
       onOpenPaper: (pid) => actions.onOpenPaper?.(pid),
+      formatPaperHref: actions.formatPaperHref,
       onToggle: () => {
         const nextExpandedIds = toggleToken(state.expandedIds || [], inn.innovation_id);
         state = { ...state, expandedIds: nextExpandedIds };
@@ -761,7 +763,7 @@ export function renderInnovationsView({
                 "a",
                 {
                   className: "parent-paper-link",
-                  href: `#/paper/${encodeURIComponent(inn.paper_id)}`,
+                  href: resolvePaperHref(actions, inn.paper_id),
                   dataset: { action: "open-parent-paper", paperId: inn.paper_id },
                   onClick: (evt) => {
                     evt.preventDefault();
@@ -812,7 +814,7 @@ export function renderInnovationsView({
           toggleNeighborsBtn,
           el(doc, "a", {
             className: "ext-link",
-            href: `#/paper/${encodeURIComponent(inn.paper_id)}`,
+            href: resolvePaperHref(actions, inn.paper_id),
             textContent: "直达单篇构思脉络报告",
             onClick: (evt) => {
               evt.preventDefault();

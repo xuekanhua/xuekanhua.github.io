@@ -6226,6 +6226,374 @@ html[data-theme="dark"] .pagination-nav-btn:disabled {
   }
 }
 
+/* =========================================================================
+   Radar Branch Switcher & Non-Main Project Branch Banner (ADR-0006)
+   ========================================================================= */
+
+.sidebar-branch-switcher {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.app-sidebar .sidebar-branch-trigger {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0;
+  width: 100%;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink);
+  font-weight: 500;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.app-sidebar .sidebar-branch-trigger.is-project-branch {
+  background: var(--duet-amber-soft);
+  border-color: var(--duet-amber-border);
+  color: var(--duet-amber);
+  font-weight: 600;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .app-sidebar .sidebar-branch-trigger:hover {
+    background: var(--bg-hover);
+    border-color: var(--rule-strong);
+    color: var(--ink);
+  }
+
+  .app-sidebar .sidebar-branch-trigger.is-project-branch:hover {
+    background: var(--duet-amber-soft);
+    border-color: var(--duet-amber);
+    color: var(--duet-amber);
+  }
+}
+
+.app-sidebar .sidebar-branch-icon-slot {
+  position: relative;
+}
+
+.app-sidebar .sidebar-branch-dot {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--duet-amber);
+  box-shadow: 0 0 0 1.5px var(--bg-sidebar);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.5);
+  transition:
+    opacity 150ms var(--ease-out-quart),
+    transform 180ms var(--ease-out-quart);
+}
+
+.app-sidebar .sidebar-branch-trigger-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding-right: 0.25rem;
+}
+
+.sidebar-branch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+}
+
+.sidebar-branch-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 1.35rem;
+  height: 1.15rem;
+  padding: 0 0.36rem;
+  border-radius: 999px;
+  background: var(--bg-well);
+  color: var(--ink-3);
+  font-family: var(--font-badge-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.sidebar-branch-trigger.is-project-branch .sidebar-branch-count {
+  background: rgba(180, 106, 20, 0.16);
+  color: var(--duet-amber);
+}
+
+.sidebar-branch-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 24px;
+  color: var(--ink-3);
+  transform: rotate(0deg);
+  transition:
+    transform var(--dur-fast) var(--ease-out-quart),
+    opacity 140ms var(--ease-out-quart);
+}
+
+.sidebar-branch-switcher.is-menu-open .sidebar-branch-caret {
+  transform: rotate(180deg);
+}
+
+.sidebar-branch-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.3rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  max-height: 260px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.sidebar-branch-menu[hidden] {
+  display: none;
+}
+
+.sidebar-branch-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  width: 100%;
+  min-width: 0;
+  padding: 0.42rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--font-ui);
+  font-size: 0.83rem;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out-quart),
+    border-color var(--dur-fast) var(--ease-out-quart),
+    color var(--dur-fast) var(--ease-out-quart);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-branch-option:hover {
+    background: var(--bg-hover);
+    color: var(--ink);
+  }
+}
+
+.sidebar-branch-option.is-selected {
+  background: var(--duet-cobalt-soft);
+  border-color: var(--duet-cobalt-border);
+  color: var(--duet-cobalt);
+  font-weight: 600;
+}
+
+.sidebar-branch-option.is-selected[data-branch-is-main="false"] {
+  background: var(--duet-amber-soft);
+  border-color: var(--duet-amber-border);
+  color: var(--duet-amber);
+}
+
+.sidebar-branch-option-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sidebar-branch-option-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-branch-kind {
+  flex: 0 0 auto;
+  padding: 0.05rem 0.34rem;
+  border-radius: 999px;
+  font-family: var(--font-badge-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.sidebar-branch-kind.is-main {
+  background: var(--bg-well);
+  color: var(--ink-3);
+}
+
+.sidebar-branch-kind.is-project {
+  background: var(--duet-amber-soft);
+  color: var(--duet-amber);
+}
+
+.sidebar-branch-option-count {
+  flex: 0 0 auto;
+  font-family: var(--font-badge-mono);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+@media (min-width: 901px) {
+  .workbench-shell.is-sidebar-collapsed .app-sidebar .sidebar-branch-caret {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .workbench-shell.is-sidebar-collapsed
+    .app-sidebar
+    .sidebar-branch-switcher.is-project-branch
+    .sidebar-branch-dot {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  .workbench-shell.is-sidebar-collapsed .sidebar-branch-menu {
+    position: fixed;
+    top: var(--branch-popover-top, 72px);
+    left: 72px;
+    z-index: 60;
+    width: 236px;
+    max-width: calc(100vw - 88px);
+    box-shadow: var(--shadow-toast);
+  }
+}
+
+.active-branch-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  flex-wrap: wrap;
+  margin: 0 auto 1.15rem;
+  padding: 0.62rem 0.9rem;
+  border: 1px solid var(--duet-amber-border);
+  border-radius: var(--radius-md);
+  background: var(--duet-amber-soft);
+  color: var(--ink);
+  min-width: 0;
+}
+
+.active-branch-info {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.active-branch-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--duet-amber);
+}
+
+.active-branch-text {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.28rem 0.55rem;
+  min-width: 0;
+}
+
+.active-branch-pill {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 0.1rem 0.46rem;
+  border-radius: 999px;
+  background: var(--duet-amber);
+  color: #ffffff;
+  font-family: var(--font-badge-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.025em;
+  line-height: 1.3;
+}
+
+.active-branch-name {
+  font-family: var(--font-ui);
+  font-size: 0.92rem;
+  font-weight: 650;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.active-branch-count {
+  font-family: var(--font-badge-mono);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--duet-amber);
+  white-space: nowrap;
+}
+
+.active-branch-desc {
+  font-size: 0.82rem;
+  color: var(--ink-2);
+  min-width: 0;
+  word-break: break-word;
+}
+
+.active-branch-return-btn {
+  flex: 0 0 auto;
+  background: var(--bg-surface);
+  border-color: var(--duet-amber-border);
+  color: var(--duet-amber);
+  font-weight: 600;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .active-branch-return-btn:hover {
+    background: var(--bg-surface);
+    border-color: var(--duet-amber);
+    color: var(--duet-amber);
+  }
+}
+
+@media (max-width: 900px) {
+  .app-sidebar .sidebar-branch-trigger {
+    height: auto;
+    padding: 0.44rem 0.65rem;
+    gap: 0.45rem;
+  }
+
+  .sidebar-branch-caret {
+    margin-left: auto;
+  }
+
+  .active-branch-banner {
+    padding: 0.6rem 0.75rem;
+    margin-bottom: 0.9rem;
+  }
+}
+
+
 
 
 
